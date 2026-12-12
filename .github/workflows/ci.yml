@@ -68,26 +68,20 @@ jobs:
         run: ctest --preset linux
 
   fedora:
-    name: Fedora ${{ matrix.release }} (${{ matrix.arch }})
+    name: Fedora 45 (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     container:
-      image: ${{ matrix.image }}
+      image: registry.fedoraproject.org/fedora:45@sha256:880882b72a8a2cb0ea385a00e5082b19b3310777157c335e3817c31ac9ae76e3
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        release: [44, 45]
-        arch: [x64, arm64]
         include:
           - arch: x64
             runner: ubuntu-26.04
           - arch: arm64
             runner: ubuntu-26.04-arm
-          - release: 44
-            image: registry.fedoraproject.org/fedora:44@sha256:b08ebb1314a1e7e7b5bd967eacba8d2958497a757d4ced79578ae78436d220ab
-          - release: 45
-            image: registry.fedoraproject.org/fedora:45@sha256:880882b72a8a2cb0ea385a00e5082b19b3310777157c335e3817c31ac9ae76e3
     steps:
       - name: Install Fedora build tools
         run: dnf install -y --setopt=install_weak_deps=False git cmake ninja-build clang clang-tools-extra

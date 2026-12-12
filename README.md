@@ -6,14 +6,12 @@ graphics dependencies. The optional triangle opens the first native window.
 
 ## Linux (x64 and ARM64)
 
-Linux support is limited to the latest [Ubuntu LTS](https://ubuntu.com/about/release-cycle)
-and stable Fedora releases still maintained upstream. The
-[CI matrix](.github/workflows/ci.yml) covers these releases on both architectures:
+The [CI matrix](.github/workflows/ci.yml) covers the supported Linux releases on
+both architectures:
 
 | Distribution     | CI toolchain                                                     |
 | ---------------- | ---------------------------------------------------------------- |
 | Ubuntu 26.04 LTS | Clang 23 from [LLVM's package repository](https://apt.llvm.org/) |
-| Fedora 44        | Fedora's Clang 22                                                |
 | Fedora 45        | Fedora's Clang 23                                                |
 
 Install CMake 3.28+, Ninja 1.11+, and the compiler with its matching
