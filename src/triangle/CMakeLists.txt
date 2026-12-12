@@ -19,13 +19,41 @@ block()
 endblock()
 
 set(triangle_runtime_dir "${CMAKE_BINARY_DIR}/$<CONFIG>")
-set(vertex_package "${triangle_runtime_dir}/shaders/triangle.vert.${NOGRAPHICSAPI_SHADER_EXTENSION}")
-set(fragment_package "${triangle_runtime_dir}/shaders/triangle.frag.${NOGRAPHICSAPI_SHADER_EXTENSION}")
-NoGraphicsAPI_compile_slang("${vertex_package}" triangle.slang vertexMain vertex)
-NoGraphicsAPI_compile_slang("${fragment_package}" triangle.slang fragmentMain fragment)
+set(triangle_shader_dir "${triangle_runtime_dir}/shaders")
 
-add_executable(protoengine_triangle main.cpp "${vertex_package}" "${fragment_package}")
+add_executable(protoengine_triangle main.cpp triangle_renderer.cpp)
 set_target_properties(protoengine_triangle PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${triangle_runtime_dir}")
 target_compile_features(protoengine_triangle PRIVATE cxx_std_23)
-target_link_libraries(protoengine_triangle PRIVATE NoGraphicsAPI::NoGraphicsAPI SDL3::SDL3)
+target_link_libraries(protoengine_triangle PRIVATE NoGraphicsAPI::NoGraphicsAPI NoGraphicsAPIUtility::types SDL3::SDL3)
 NoGraphicsAPI_disable_exceptions(protoengine_triangle)
+
+function(triangle_shader name source entry stage)
+  set(output "${triangle_shader_dir}/${name}.${NOGRAPHICSAPI_SHADER_EXTENSION}")
+  NoGraphicsAPI_compile_slang("${output}" "${source}" "${entry}" "${stage}" ${ARGN})
+  target_sources(protoengine_triangle PRIVATE "${output}")
+endfunction()
+
+triangle_shader(triangle.vert triangle.slang vertexMain vertex)
+triangle_shader(triangle.frag triangle.slang fragmentMain fragment)
+triangle_shader(scene_temporal.frag triangle.slang sceneTemporal fragment)
+triangle_shader(smaa.vert smaa.slang fullscreenMain vertex)
+triangle_shader(smaa_edges.frag smaa.slang edgesMain fragment)
+triangle_shader(smaa_weights.frag smaa.slang weightsMain fragment)
+triangle_shader(smaa_neighborhood.frag smaa.slang neighborhoodMain fragment)
+triangle_shader(smaa_neighborhood_temporal.frag smaa.slang neighborhoodMain fragment DEFINES SMAA_REPROJECTION=1)
+triangle_shader(smaa_resolve.frag smaa.slang resolveMain fragment DEFINES SMAA_REPROJECTION=1)
+
+# Tightly packed array bytes from iryoku/smaa@71c806a838bdd7d517df19192a20f0c61b3ca29d,
+# the same revision as SMAA.hlsl. See docs/wayfinding/smaa-t2x.md for the layout.
+foreach(name IN ITEMS AreaTex.rg8 SearchTex.r8)
+  set(input "${CMAKE_CURRENT_SOURCE_DIR}/smaa_reference/${name}")
+  set(output "${triangle_shader_dir}/${name}")
+  add_custom_command(
+    OUTPUT "${output}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${triangle_shader_dir}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${input}" "${output}"
+    DEPENDS "${input}"
+    VERBATIM
+  )
+  target_sources(protoengine_triangle PRIVATE "${output}")
+endforeach()
