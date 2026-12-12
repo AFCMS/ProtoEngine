@@ -46,7 +46,7 @@ The CI formatting check uses Clang 23. On Ubuntu, substitute `clang-format-23`
 for `clang-format`.
 
 ```sh
-clang-format --dry-run --Werror src/core.cppm src/triangle/main.cpp tests/module_smoke.cpp
+clang-format --dry-run --Werror src/core.cppm src/triangle/*.cpp src/triangle/*.hpp tests/module_smoke.cpp
 ```
 
 Use `clang-format -i` on those files to apply LLVM formatting.
@@ -57,8 +57,9 @@ The [triangle app](src/triangle/main.cpp) uses SDL3 for events and passes its
 native window handle to a pinned revision of NoGraphicsAPI's
 [`petafab` branch](https://github.com/sebbbi/NoGraphicsAPI/tree/ee7545df613e9337c67088e2d2c7f3dd6c4f198e).
 NoGraphicsAPI owns Vulkan device creation and presentation. The
-[Slang source](src/triangle/triangle.slang) selects three constant vertices by vertex ID and
-needs no buffers, descriptors, or root record.
+[scene shader](src/triangle/triangle.slang) selects three constant vertices by vertex ID.
+The [SMAA shaders](src/triangle/smaa.slang) use NoGraphicsAPI's texture and sampler heaps;
+see the [implementation notes](docs/wayfinding/smaa-t2x.md) for the reference and conventions.
 
 Install the SDL3 development package, Vulkan 1.4.357+ headers and the Vulkan loader,
 Python 3.9+, [Slang](https://github.com/shader-slang/slang/releases) 2026.14.1+,
@@ -77,6 +78,9 @@ Vsync is on by default. To disable FIFO pacing at launch, run:
 ```sh
 ./build/linux-triangle/Debug/protoengine_triangle --no-vsync
 ```
+
+The default is `--aa=off`. Use `--aa=1x` for spatial SMAA or `--aa=t2x` for
+two-phase temporal SMAA. Add `--animate` in any mode to compare a moving triangle.
 
 `petafab` requests mailbox presentation on Wayland (still synchronized to
 compositor scanout) and immediate presentation on X11 and Windows. The
