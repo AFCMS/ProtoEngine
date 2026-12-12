@@ -18,12 +18,90 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  todo:
-    name: TODO
-    runs-on: "ubuntu-latest"
-    if: false
+  linux:
+    name: Ubuntu 26.04 (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install Clang and build tools
+        run: |
+          curl --fail --silent --show-error --location \
+            --output "$RUNNER_TEMP/llvm-snapshot.asc" \
+            https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo install -Dm644 "$RUNNER_TEMP/llvm-snapshot.asc" /etc/apt/keyrings/protoengine-llvm.asc
+          sudo tee /etc/apt/sources.list.d/protoengine-llvm.sources >/dev/null <<'EOF'
+          Types: deb
+          URIs: https://apt.llvm.org/resolute/
+          Suites: llvm-toolchain-resolute-23
+          Components: main
+          Signed-By: /etc/apt/keyrings/protoengine-llvm.asc 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          EOF
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y -t llvm-toolchain-resolute-23 \
+            cmake ninja-build clang-23 clang-tools-23 clang-tidy-23 clang-format-23
+
+      - name: Check C++ formatting
+        shell: bash
+        run: git ls-files -z -- '*.cpp' '*.cppm' '*.hpp' | xargs -0 -r clang-format-23 --dry-run --Werror
+
+      - name: Configure
+        run: cmake --preset linux -D CMAKE_CXX_COMPILER=clang++-23 -D PROTOENGINE_ENABLE_CLANG_TIDY=ON
+
+      - name: Build and lint
+        run: cmake --build --preset linux
+
+      - name: Test
+        run: ctest --preset linux
+
+  fedora:
+    name: Fedora ${{ matrix.release }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [44, 45]
+        arch: [x64, arm64]
+        include:
+          - arch: x64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+          - release: 44
+            image: registry.fedoraproject.org/fedora:44@sha256:b08ebb1314a1e7e7b5bd967eacba8d2958497a757d4ced79578ae78436d220ab
+          - release: 45
+            image: registry.fedoraproject.org/fedora:45@sha256:880882b72a8a2cb0ea385a00e5082b19b3310777157c335e3817c31ac9ae76e3
+    steps:
+      - name: Install Fedora build tools
+        run: dnf install -y --setopt=install_weak_deps=False git cmake ninja-build clang clang-tools-extra
+
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: cmake --preset linux -D PROTOENGINE_ENABLE_CLANG_TIDY=ON
+
+      - name: Build and lint
+        run: cmake --build --preset linux
+
+      - name: Test
+        run: ctest --preset linux
