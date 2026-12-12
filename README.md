@@ -1,8 +1,8 @@
 # ProtoEngine
 
 ProtoEngine's first deliverable is a native glTF renderer, without an editor UI
-or C# scripting. This checkout starts with a C++23 library and a smoke test that
-imports its named module. Rendering dependencies are not needed yet.
+or C# scripting. The C++23 library and its module smoke test build without
+graphics dependencies. The optional triangle opens the first native window.
 
 ## Linux (x64 and ARM64)
 
@@ -46,10 +46,47 @@ The CI formatting check uses Clang 23. On Ubuntu, substitute `clang-format-23`
 for `clang-format`.
 
 ```sh
-clang-format --dry-run --Werror src/core.cppm tests/module_smoke.cpp
+clang-format --dry-run --Werror src/core.cppm src/triangle/main.cpp tests/module_smoke.cpp
 ```
 
 Use `clang-format -i` on those files to apply LLVM formatting.
+
+### SDL3/Vulkan triangle
+
+The [triangle app](src/triangle/main.cpp) uses SDL3 for events and passes its
+native window handle to a pinned revision of NoGraphicsAPI's
+[`petafab` branch](https://github.com/sebbbi/NoGraphicsAPI/tree/ee7545df613e9337c67088e2d2c7f3dd6c4f198e).
+NoGraphicsAPI owns Vulkan device creation and presentation. The
+[Slang source](src/triangle/triangle.slang) selects three constant vertices by vertex ID and
+needs no buffers, descriptors, or root record.
+
+Install the SDL3 development package, Vulkan 1.4.357+ headers and the Vulkan loader,
+Python 3.9+, [Slang](https://github.com/shader-slang/slang/releases) 2026.14.1+,
+and SPIRV-Tools 2026.3+ (`spirv-val`). The GPU and driver must support
+[`petafab`'s Vulkan feature set](https://github.com/sebbbi/NoGraphicsAPI/blob/ee7545df613e9337c67088e2d2c7f3dd6c4f198e/docs/vulkan-support.md),
+including mesh and task shaders. Use a Wayland or X11 desktop.
+
+```sh
+cmake --preset linux-triangle
+cmake --build --preset linux-triangle
+./build/linux-triangle/Debug/protoengine_triangle
+```
+
+Vsync is on by default. To disable FIFO pacing at launch, run:
+
+```sh
+./build/linux-triangle/Debug/protoengine_triangle --no-vsync
+```
+
+`petafab` requests mailbox presentation on Wayland (still synchronized to
+compositor scanout) and immediate presentation on X11 and Windows. The
+requested mode must be available on the current surface.
+
+On Ubuntu, pass `-D CMAKE_CXX_COMPILER=clang++-23` at configure time.
+If `slangc` is not on `PATH`, pass `-D NOGRAPHICSAPI_SLANGC=/path/to/slangc`.
+The build fetches the pinned NoGraphicsAPI source and uses its compiler helper
+to validate and package both Vulkan shader variants. Keep the generated
+`shaders/` directory next to the executable; no shader compiler runs at startup.
 
 ## Windows (x64)
 
@@ -79,6 +116,8 @@ The preset can also configure a Windows cross-build from Linux with
 `XWIN_ROOT` set to the absolute sysroot path. Run its executable on Windows.
 The SDK files are not included in this repository. Linux is the initial CI
 target; the Windows build and runtime paths still need verification.
+To build the triangle there, install the same graphics dependencies and pass
+`-D PROTOENGINE_BUILD_TRIANGLE=ON` to the Windows configure command.
 
 ## License
 

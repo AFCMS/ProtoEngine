@@ -22,6 +22,11 @@ target_sources(protoengine
     FILE_SET CXX_MODULES FILES src/core.cppm
 )
 
+option(PROTOENGINE_BUILD_TRIANGLE "Build the SDL3 and NoGraphicsAPI triangle" OFF)
+if(PROTOENGINE_BUILD_TRIANGLE)
+  add_subdirectory(src/triangle)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   add_executable(protoengine_module_smoke tests/module_smoke.cpp)

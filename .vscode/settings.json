@@ -14,7 +14,6 @@
     },
     "editor.suggest.insertMode": "replace",
     "editor.tabSize": 2,
-    "editor.defaultFormatter": "oxc.oxc-vscode"
   },
   "[jsonc]": {
     "editor.quickSuggestions": {
@@ -22,7 +21,6 @@
     },
     "editor.suggest.insertMode": "replace",
     "editor.tabSize": 2,
-    "editor.defaultFormatter": "oxc.oxc-vscode"
   },
   "[yaml]": {
     "editor.insertSpaces": true,
@@ -35,10 +33,8 @@
       "other": true,
       "comments": false
     },
-    "editor.defaultFormatter": "oxc.oxc-vscode"
   },
   "[github-actions-workflow]": {
     "editor.tabSize": 2,
-    "editor.defaultFormatter": "oxc.oxc-vscode"
   }
 }

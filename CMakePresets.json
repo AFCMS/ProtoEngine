@@ -30,6 +30,14 @@
       }
     },
     {
+      "name": "linux-triangle",
+      "displayName": "Linux SDL3/Vulkan triangle",
+      "inherits": "linux",
+      "cacheVariables": {
+        "PROTOENGINE_BUILD_TRIANGLE": true
+      }
+    },
+    {
       "name": "windows-x64",
       "displayName": "Windows x64 (Clang and xwin)",
       "inherits": "ninja",
@@ -38,6 +46,7 @@
   ],
   "buildPresets": [
     { "name": "linux", "configurePreset": "linux" },
+    { "name": "linux-triangle", "configurePreset": "linux-triangle" },
     { "name": "windows-x64", "configurePreset": "windows-x64" }
   ],
   "testPresets": [

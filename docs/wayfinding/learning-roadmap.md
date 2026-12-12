@@ -4,7 +4,7 @@
 
 ## What exists today
 
-The [starter project](../../README.md) has an MIT license, a C++23 module library, and a smoke test. The [CI workflow](../../.github/workflows/ci.yml) targets native Linux x64 and ARM64. The Windows x64 preset uses Clang and xwin-provisioned CRT/SDK files; the Windows build and runtime paths are not verified yet. No graphics dependency has been added. PCI enumeration saw an RTX 5090 and Radeon 610M during wayfinding, but `vulkaninfo` did not establish a working desktop surface in that shell.
+The [starter project](../../README.md) has an MIT license, a C++23 module library, and a smoke test. The [CI workflow](../../.github/workflows/ci.yml) targets native Linux x64 and ARM64. The optional [SDL3 triangle](../../README.md#sdl3vulkan-triangle) uses pinned NoGraphicsAPI `petafab` and offline Slang shaders. Drawing, resizing, and shutdown were verified on the RTX 5090 with Wayland and X11. The Windows x64 preset uses Clang and xwin-provisioned CRT/SDK files; its build and runtime paths are not verified yet.
 
 ## Work in short, reviewable sessions
 
