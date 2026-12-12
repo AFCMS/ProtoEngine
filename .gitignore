@@ -1,3 +1,83 @@
+# Based on Toptal's gitignore.io templates:
+# https://www.toptal.com/developers/gitignore/api/visualstudiocode,clion,cmake,c++
+
+# CMake, Ninja, and CLion build trees
 /build/
-/CMakeUserPresets.json
+cmake-build-*/
+CMakeLists.txt.user
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+/Makefile
+/build.ninja
+.ninja_deps
+.ninja_log
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+*-prefix/
+CMakeUserPresets.json
+
+# Local Windows toolchain downloads
 /.xwin-cache/
+
+# C++ dependency files, objects, precompiled headers, and module interfaces
+*.d
+*.slo
+*.lo
+*.o
+*.obj
+*.gch
+*.pch
+*.bmi
+*.pcm
+*.ifc
+
+# Libraries, executables, and debug symbols
+*.a
+*.la
+*.lai
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.out
+*.app
+*.pdb
+
+# CLion workspace state and caches; keep shared project settings trackable
+.idea/**/workspace.xml
+.idea/**/tasks.xml
+.idea/**/usage.statistics.xml
+.idea/**/dictionaries/
+.idea/**/shelf/
+.idea/**/aws.xml
+.idea/**/contentModel.xml
+.idea/**/dataSources/
+.idea/**/dataSources.ids
+.idea/**/dataSources.local.xml
+.idea/**/sqlDataSources.xml
+.idea/**/dynamic.xml
+.idea/**/uiDesigner.xml
+.idea/**/dbnavigator.xml
+.idea/**/httpRequests/
+.idea/**/sonarlint/
+.idea/**/sonarIssues.xml
+.idea/**/caches/
+.idea/$CACHE_FILE$
+*.iws
+
+# VS Code's shared project configuration stays trackable
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+!.vscode/*.code-snippets
+.history/
+*.vsix
