@@ -55,13 +55,15 @@ The [triangle app](src/triangle/main.cpp) uses SDL3 for events and passes its
 native window handle to a pinned revision of NoGraphicsAPI's
 [`petafab` branch](https://github.com/sebbbi/NoGraphicsAPI/tree/ee7545df613e9337c67088e2d2c7f3dd6c4f198e).
 NoGraphicsAPI owns Vulkan device creation and presentation. The
-[scene shader](src/triangle/triangle.slang) selects three constant vertices by vertex ID.
+[triangle shader](src/triangle/triangle.slang) selects three constant vertices by vertex ID.
+The same app can preview a static glTF scene with a KTX2 base-color texture.
 The [SMAA shaders](src/triangle/smaa.slang) use NoGraphicsAPI's texture and sampler heaps;
 see the [implementation notes](docs/wayfinding/smaa-t2x.md) for the reference and conventions.
 
 Install the SDL3 development package, Vulkan 1.4.357+ headers and the Vulkan loader,
 Python 3.9+, [Slang](https://github.com/shader-slang/slang/releases) 2026.14.1+,
-and SPIRV-Tools 2026.3+ (`spirv-val`). The GPU and driver must support
+SPIRV-Tools 2026.3+ (`spirv-val`), and Bash (Git Bash on Windows) for libktx's
+build. The GPU and driver must support
 [`petafab`'s Vulkan feature set](https://github.com/sebbbi/NoGraphicsAPI/blob/ee7545df613e9337c67088e2d2c7f3dd6c4f198e/docs/vulkan-support.md),
 including mesh and task shaders. Use a Wayland or X11 desktop.
 
@@ -71,6 +73,8 @@ cmake --build --preset linux-triangle
 ./build/linux-triangle/Debug/protoengine_triangle
 ```
 
+Press **F** to toggle fullscreen.
+
 Vsync is on by default. To disable FIFO pacing at launch, run:
 
 ```sh
@@ -78,7 +82,40 @@ Vsync is on by default. To disable FIFO pacing at launch, run:
 ```
 
 The default is `--aa=off`. Use `--aa=1x` for spatial SMAA or `--aa=t2x` for
-two-phase temporal SMAA. Add `--animate` in any mode to compare a moving triangle.
+two-phase temporal SMAA. Add `--animate` in any mode to move the scene horizontally.
+
+To display the bundled textured cube or preview another asset:
+
+```sh
+./build/linux-triangle/Debug/protoengine_triangle --model
+./build/linux-triangle/Debug/protoengine_triangle --model=path/to/scene.glb --aa=1x
+```
+
+Hold the left mouse button and drag to orbit the camera around the model.
+Drag horizontally to circle it or vertically to move above and below it.
+
+The preview loads the default scene (or the first scene) in a `.gltf` or `.glb`,
+applies node transforms, and fits the triangle meshes into a depth-tested
+perspective view. It shows opaque base-color factors and optional KTX2 base-color
+images; this is not a PBR renderer. [cgltf](https://github.com/jkuhlmann/cgltf)
+reads the scene and [libktx](https://github.com/KhronosGroup/KTX-Software)
+transcodes Basis Universal textures selected by `KHR_texture_basisu` to sRGB
+RGBA8 for upload, including their stored mips. Top-left 2D RGBA8 KTX2 images can
+also be uploaded without transcoding. Images may be external or embedded.
+PNG/JPEG base-color images, transparency, compressed geometry, skins,
+animation, and other material channels are outside this preview's scope.
+Without `--model`, the original triangle still runs.
+
+The model preview uses the [Qwantani Moon Noon](https://polyhaven.com/a/qwantani_moon_noon)
+sky from Poly Haven (CC0) as a background, not as lighting. Its bundled KTX2
+uses six 512×512 packed HDR faces with a full mip chain. The renderer uploads it
+once and samples it only where the model leaves the background visible.
+To regenerate the asset offline with FFmpeg (including `ffprobe`) and KTX-Software
+4.4.2 on `PATH`, run:
+
+```sh
+python3 src/triangle/skyboxes/convert_exr.py qwantani_moon_noon_4k.exr src/triangle/skyboxes/qwantani_moon_noon.ktx2
+```
 
 `petafab` requests mailbox presentation on Wayland (still synchronized to
 compositor scanout) and immediate presentation on X11 and Windows. The
@@ -86,9 +123,10 @@ requested mode must be available on the current surface.
 
 On Ubuntu, pass `-D CMAKE_CXX_COMPILER=clang++-23` at configure time.
 If `slangc` is not on `PATH`, pass `-D NOGRAPHICSAPI_SLANGC=/path/to/slangc`.
-The build fetches the pinned NoGraphicsAPI source and uses its compiler helper
+The build fetches pinned NoGraphicsAPI, cgltf, and KTX-Software sources and uses NoGraphicsAPI's compiler helper
 to validate and package both Vulkan shader variants. Keep the generated
-`shaders/` directory next to the executable; no shader compiler runs at startup.
+`shaders/`, `models/`, and `skyboxes/` directories next to the executable. No shader compiler
+runs at startup.
 
 ## Windows (x64)
 

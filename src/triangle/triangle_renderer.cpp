@@ -1,9 +1,16 @@
 #include "triangle_renderer.hpp"
+#include "model_asset.hpp"
 #include "triangle_shared.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstring>
+#include <ktx.h>
 #include <memory>
+#include <numbers>
+#include <vulkan/vulkan_core.h>
 
 namespace {
 
@@ -15,6 +22,9 @@ constexpr auto color_format = gpu::Format::rgba8_srgb;
 constexpr auto velocity_format = gpu::Format::rg16_float;
 constexpr auto weights_format = gpu::Format::rgba8_unorm;
 constexpr auto history_format = gpu::Format::rgba16_float;
+constexpr auto depth_format = gpu::Format::d32_float;
+constexpr float full_turn = 2.0F * std::numbers::pi_v<float>;
+constexpr float pitch_limit = 85.0F * full_turn / 360.0F;
 constexpr gpu::uint32x3 area_extent{160, 560, 1};
 constexpr gpu::uint32x3 search_extent{64, 16, 1};
 constexpr size_t area_size = size_t{area_extent.x} * area_extent.y * 2;
@@ -37,16 +47,16 @@ struct ShaderEntry {
   const char *entry_point;
 };
 
-Asset load_asset(const char *filename) {
+Asset load_asset(const char *filename, const char *directory = "shaders") {
   const char *base_path = SDL_GetBasePath();
   if (!base_path) {
-    SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Could not find shader directory: %s",
+    SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Could not find asset directory: %s",
                  SDL_GetError());
     return {};
   }
 
   char *path = nullptr;
-  if (SDL_asprintf(&path, "%sshaders/%s", base_path, filename) < 0) {
+  if (SDL_asprintf(&path, "%s%s/%s", base_path, directory, filename) < 0) {
     SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Could not form asset path for %s",
                  filename);
     return {};
@@ -62,7 +72,8 @@ Asset load_asset(const char *filename) {
 
 gpu::PSO *create_pipeline(gpu::Device *device, const gpu::ShaderStage &vertex,
                           ShaderEntry fragment_entry,
-                          gpu::Span<const gpu::ColorTargetDesc> targets) {
+                          gpu::Span<const gpu::ColorTargetDesc> targets,
+                          gpu::Format depth = gpu::Format::undefined) {
   if (!vertex.code.data)
     return nullptr;
   const auto fragment = load_asset(fragment_entry.filename);
@@ -71,7 +82,8 @@ gpu::PSO *create_pipeline(gpu::Device *device, const gpu::ShaderStage &vertex,
   return gpu::create_graphics_pso(
       device, {.vertex = vertex,
                .fragment = fragment.stage(fragment_entry.entry_point),
-               .color_targets = targets});
+               .color_targets = targets,
+               .depth_format = depth});
 }
 
 void describe_sampled(gpu::TextureDescriptorHeap *heap, SmaaTexture slot,
@@ -111,8 +123,11 @@ bool TriangleRenderer::Image::create(gpu::Device *device,
   texture = gpu::create_texture(device, desc, heap, 0);
   if (!texture)
     return false;
+  constexpr auto attachment_usages =
+      gpu::TextureUsage::color_attachment |
+      gpu::TextureUsage::depth_stencil_attachment;
   if ((static_cast<uint32>(desc.usage) &
-       static_cast<uint32>(gpu::TextureUsage::color_attachment)) != 0) {
+       static_cast<uint32>(attachment_usages)) != 0) {
     view = gpu::create_render_view(texture);
     return view != nullptr;
   }
@@ -132,10 +147,18 @@ TriangleRenderer::~TriangleRenderer() {
   gpu::wait_idle(device_);
   gpu::destroy_texture_descriptor_heap(textures_);
   gpu::destroy_sampler_descriptor_heap(samplers_);
+  gpu::destroy_texture_descriptor_heap(model_textures_);
+  gpu::destroy_sampler_descriptor_heap(model_samplers_);
   destroy_targets();
+  for (auto &image : base_colors_)
+    image.destroy();
+  skybox_.destroy();
+  gpu::destroy_gpu_heap(model_vertices_);
+  gpu::destroy_gpu_heap(model_indices_);
   area_.destroy();
   search_.destroy();
   gpu::destroy_pso(scene_pso_);
+  gpu::destroy_pso(skybox_pso_);
   gpu::destroy_pso(edge_pso_);
   gpu::destroy_pso(weights_pso_);
   gpu::destroy_pso(neighborhood_pso_);
@@ -148,7 +171,8 @@ TriangleRenderer::~TriangleRenderer() {
   gpu::destroy_device(device_);
 }
 
-bool TriangleRenderer::initialize(const gpu::DeviceDesc &desc) {
+bool TriangleRenderer::initialize(const gpu::DeviceDesc &desc,
+                                  const char *model_path) {
   device_ = gpu::create_device(desc).device;
   if (!device_)
     return false;
@@ -163,6 +187,8 @@ bool TriangleRenderer::initialize(const gpu::DeviceDesc &desc) {
       return false;
   }
 
+  if (model_path && (!upload_model(model_path) || !upload_skybox()))
+    return false;
   if (!create_pipelines(desc.swapchain_format))
     return false;
   if (antialiasing_ == Antialiasing::off)
@@ -194,15 +220,36 @@ bool TriangleRenderer::create_pipelines(gpu::Format output_format) {
       {.format = off ? output_format : color_format},
       {.format = velocity_format},
   };
-  const auto scene = load_asset("triangle.vert.shader");
-  const ShaderEntry scene_fragment =
-      temporal ? ShaderEntry{"scene_temporal.frag.shader", "sceneTemporal"}
-               : ShaderEntry{"triangle.frag.shader", "fragmentMain"};
-  scene_pso_ =
-      create_pipeline(device_, scene.stage("vertexMain"), scene_fragment,
-                      {scene_targets, temporal ? 2U : 1U});
-  if (!scene_pso_ || off)
-    return scene_pso_ != nullptr;
+  const bool model = model_index_count_ != 0;
+  const auto scene =
+      load_asset(model ? "model.vert.shader" : "triangle.vert.shader");
+  ShaderEntry scene_fragment;
+  if (model)
+    scene_fragment =
+        temporal ? ShaderEntry{"model_temporal.frag.shader", "modelTemporal"}
+                 : ShaderEntry{"model.frag.shader", "modelFragment"};
+  else
+    scene_fragment =
+        temporal ? ShaderEntry{"scene_temporal.frag.shader", "sceneTemporal"}
+                 : ShaderEntry{"triangle.frag.shader", "fragmentMain"};
+  scene_pso_ = create_pipeline(
+      device_, scene.stage(model ? "modelVertex" : "vertexMain"),
+      scene_fragment, {scene_targets, temporal ? 2U : 1U},
+      model ? depth_format : gpu::Format::undefined);
+  if (!scene_pso_)
+    return false;
+  if (model) {
+    const auto sky = load_asset("skybox.vert.shader");
+    skybox_pso_ = create_pipeline(
+        device_, sky.stage("skyVertex"),
+        temporal ? ShaderEntry{"skybox_temporal.frag.shader", "skyTemporal"}
+                 : ShaderEntry{"skybox.frag.shader", "skyFragment"},
+        {scene_targets, temporal ? 2U : 1U}, depth_format);
+    if (!skybox_pso_)
+      return false;
+  }
+  if (off)
+    return true;
 
   if (!gpu::get_texture_size_align(
            device_, {.format = edge_format_, .usage = target_usage})
@@ -229,6 +276,162 @@ bool TriangleRenderer::create_pipelines(gpu::Format output_format) {
                                    {{.format = output_format}});
   return edge_pso_ && weights_pso_ && neighborhood_pso_ &&
          (!temporal || resolve_pso_);
+}
+
+bool TriangleRenderer::upload_model(const char *path) {
+  ModelAsset model;
+  if (!load_model_asset(path, model))
+    return false;
+  const auto vertex_bytes = model.vertices.size() * sizeof(ModelVertex);
+  const auto index_bytes = model.indices.size() * sizeof(uint32);
+  model_vertices_ = gpu::create_gpu_heap(device_, vertex_bytes);
+  model_indices_ = gpu::create_gpu_heap(device_, index_bytes);
+  const auto texture_count = static_cast<uint32>(model.textures.size());
+  // The skybox takes the slot after the material textures in both heaps.
+  model_textures_ =
+      gpu::create_texture_descriptor_heap(device_, texture_count + 1);
+  model_samplers_ =
+      gpu::create_sampler_descriptor_heap(device_, texture_count + 1);
+  if (!model_vertices_.range.cpu || !model_indices_.range.cpu ||
+      !model_textures_ || !model_samplers_)
+    return false;
+  std::memcpy(model_vertices_.range.cpu, model.vertices.data(), vertex_bytes);
+  std::memcpy(model_indices_.range.cpu, model.indices.data(), index_bytes);
+
+  base_colors_.resize(texture_count);
+  size_t staging_bytes = 0;
+  for (uint32 i = 0; i < texture_count; ++i) {
+    const auto &source = model.textures[i];
+    auto &image = base_colors_[i];
+    if (!image.create(device_, {.extent = source.extent,
+                                .mip_levels = static_cast<uint32>(
+                                    source.mip_offsets.size()),
+                                .format = color_format,
+                                .usage = lookup_usage}))
+      return false;
+    gpu::write_texture_descriptor(
+        model_textures_, i, image.texture, gpu::TextureDescriptorType::sampled,
+        {.mip_count = source.mip_filtering ? 0U : 1U});
+    gpu::write_sampler_descriptor(model_samplers_, i, source.sampler);
+    staging_bytes += source.pixels.size();
+  }
+  const auto staging = gpu::create_gpu_heap(device_, staging_bytes);
+  if (!staging.range.cpu) {
+    gpu::destroy_gpu_heap(staging);
+    return false;
+  }
+  auto *commands = gpu::begin_commands(frames_.front().commands);
+  size_t cursor = 0;
+  for (uint32 i = 0; i < texture_count; ++i) {
+    const auto &source = model.textures[i];
+    auto *texture = base_colors_[i].texture;
+    std::memcpy(staging.range.cpu + cursor, source.pixels.data(),
+                source.pixels.size());
+    gpu::initialize_texture(commands, texture);
+    for (uint32 level = 0; level < source.mip_offsets.size(); ++level) {
+      const auto offset = source.mip_offsets[level];
+      gpu::copy_memory_to_texture(commands,
+                                  {.gpu = staging.range.gpu + cursor + offset,
+                                   .size = source.pixels.size() - offset},
+                                  texture, {.mip_level = level});
+    }
+    cursor += source.pixels.size();
+  }
+  finish_upload(commands);
+  gpu::destroy_gpu_heap(staging);
+  model_index_count_ = static_cast<uint32>(model.indices.size());
+  SDL_Log("Loaded model %s (%u triangles)", path, model_index_count_ / 3);
+  return true;
+}
+
+bool TriangleRenderer::upload_skybox() {
+  const auto file = load_asset("qwantani_moon_noon.ktx2", "skyboxes");
+  if (!file.bytes)
+    return false;
+
+  ktxTexture2 *raw = nullptr;
+  const auto result = ktxTexture2_CreateFromMemory(
+      static_cast<const ktx_uint8_t *>(file.bytes.get()), file.size,
+      KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &raw);
+  if (result != KTX_SUCCESS) {
+    SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Could not load skybox KTX2: %s",
+                 ktxErrorString(result));
+    return false;
+  }
+  const std::unique_ptr<ktxTexture2, decltype(&ktxTexture2_Destroy)> cube(
+      raw, ktxTexture2_Destroy);
+  constexpr uint32 face_count = 6;
+  const auto width = cube->baseWidth;
+  if (!cube->isCubemap || cube->isArray || cube->numDimensions != 2 ||
+      cube->numFaces != face_count || width != cube->baseHeight ||
+      cube->numLevels == 0 || cube->numLevels > std::bit_width(width) ||
+      cube->generateMipmaps || cube->orientation.x != KTX_ORIENT_X_RIGHT ||
+      cube->orientation.y != KTX_ORIENT_Y_DOWN ||
+      cube->vkFormat != VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
+    SDL_LogError(
+        SDL_LOG_CATEGORY_RENDER,
+        "Expected a top-left packed HDR KTX2 cubemap with stored mips");
+    return false;
+  }
+
+  auto *texture = ktxTexture(cube.get());
+  const auto *pixels = ktxTexture_GetData(texture);
+  const auto size = ktxTexture_GetDataSize(texture);
+  std::array<ktx_size_t, 32> mip_offsets{};
+  for (uint32 level = 0; level < cube->numLevels; ++level) {
+    auto &offset = mip_offsets[level];
+    // The six packed 32-bit faces of each KTX2 mip are contiguous.
+    const auto face_size = ktxTexture_GetImageSize(texture, level);
+    if (ktxTexture_GetImageOffset(texture, level, 0, 0, &offset) !=
+            KTX_SUCCESS ||
+        offset > size || face_size > (size - offset) / face_count) {
+      SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Invalid cubemap mip %u", level);
+      return false;
+    }
+  }
+
+  if (!skybox_.create(device_, {.type = gpu::TextureType::cube,
+                                .extent = {width, width, 1},
+                                .mip_levels = cube->numLevels,
+                                .layer_count = face_count,
+                                .format = gpu::Format::rg11b10_float,
+                                .usage = lookup_usage}))
+    return false;
+  const auto slot = static_cast<uint32>(base_colors_.size());
+  gpu::write_texture_descriptor(model_textures_, slot, skybox_.texture,
+                                gpu::TextureDescriptorType::sampled);
+  gpu::write_sampler_descriptor(model_samplers_, slot,
+                                {.address_u = gpu::AddressMode::clamp_to_edge,
+                                 .address_v = gpu::AddressMode::clamp_to_edge,
+                                 .address_w = gpu::AddressMode::clamp_to_edge});
+
+  const auto staging = gpu::create_gpu_heap(device_, size);
+  if (!staging.range.cpu) {
+    gpu::destroy_gpu_heap(staging);
+    return false;
+  }
+  std::memcpy(staging.range.cpu, pixels, size);
+  auto *commands = gpu::begin_commands(frames_.front().commands);
+  gpu::initialize_texture(commands, skybox_.texture);
+  for (uint32 level = 0; level < cube->numLevels; ++level) {
+    const auto offset = mip_offsets[level];
+    gpu::copy_memory_to_texture(
+        commands, {.gpu = staging.range.gpu + offset, .size = size - offset},
+        skybox_.texture, {.mip_level = level, .slice_count = face_count});
+  }
+  finish_upload(commands);
+  gpu::destroy_gpu_heap(staging);
+  return true;
+}
+
+void TriangleRenderer::finish_upload(gpu::CommandBuffer *commands) {
+  gpu::barrier(commands, gpu::Stage::transfer, gpu::Access::transfer_write,
+               gpu::Stage::fragment, gpu::Access::shader_read);
+  gpu::end_commands(commands);
+  ++completion_.value;
+  gpu::submit(device_, {.commands = {commands}, .completion = completion_});
+  gpu::wait_timeline(completion_);
+  gpu::reset_command_pool(frames_.front().commands);
 }
 
 bool TriangleRenderer::upload_lookup_textures() {
@@ -266,12 +469,7 @@ bool TriangleRenderer::upload_lookup_textures() {
                               area_.texture);
   gpu::copy_memory_to_texture(commands, gpu::gpu_range(search_staging),
                               search_.texture);
-  gpu::barrier(commands, gpu::Stage::transfer, gpu::Access::transfer_write,
-               gpu::Stage::fragment, gpu::Access::shader_read);
-  gpu::end_commands(commands);
-  ++completion_.value;
-  gpu::submit(device_, {.commands = {commands}, .completion = completion_});
-  gpu::wait_timeline(completion_);
+  finish_upload(commands);
   gpu::destroy_gpu_heap(area_staging);
   gpu::destroy_gpu_heap(search_staging);
   return true;
@@ -283,7 +481,7 @@ bool TriangleRenderer::resize_targets(gpu::CommandBuffer *commands,
     return true;
 
   // The heap owns sampled views of the targets. Retire it before the images.
-  if (textures_)
+  if (textures_ || depth_.texture)
     gpu::wait_timeline(completion_);
   gpu::destroy_texture_descriptor_heap(textures_);
   textures_ = nullptr;
@@ -291,6 +489,18 @@ bool TriangleRenderer::resize_targets(gpu::CommandBuffer *commands,
   reset_history();
 
   const gpu::uint32x3 size{extent.x, extent.y, 1};
+  if (model_index_count_ != 0) {
+    if (!depth_.create(device_,
+                       {.extent = size,
+                        .format = depth_format,
+                        .usage = gpu::TextureUsage::depth_stencil_attachment}))
+      return false;
+    gpu::initialize_texture(commands, depth_.texture);
+  }
+  if (antialiasing_ == Antialiasing::off) {
+    extent_ = extent;
+    return true;
+  }
   if (!color_.create(device_, {.extent = size,
                                .format = color_format,
                                .srgb_views = true,
@@ -343,6 +553,7 @@ bool TriangleRenderer::resize_targets(gpu::CommandBuffer *commands,
 }
 
 void TriangleRenderer::destroy_targets() {
+  depth_.destroy();
   color_.destroy();
   edges_.destroy();
   weights_.destroy();
@@ -354,17 +565,43 @@ void TriangleRenderer::destroy_targets() {
 void TriangleRenderer::draw_scene(gpu::CommandBuffer *commands,
                                   const void *root,
                                   gpu::RenderView *output) const {
+  const bool model = model_index_count_ != 0;
+  const auto load = model ? gpu::LoadOp::discard : gpu::LoadOp::clear;
   const gpu::ColorAttachment attachments[] = {
       {.render_view = output,
-       .load = gpu::LoadOp::clear,
+       .load = load,
        .clear = {.x = 0.012F, .y = 0.016F, .z = 0.026F}},
-      {.render_view = velocity_.view, .load = gpu::LoadOp::clear},
+      {.render_view = velocity_.view, .load = load},
   };
   const bool temporal = antialiasing_ == Antialiasing::smaa_t2x;
-  gpu::begin_render_pass(commands,
-                         {.colors = {attachments, temporal ? 2U : 1U}});
+  gpu::RenderingDesc pass{.colors = {attachments, temporal ? 2U : 1U}};
+  if (model) {
+    // Queue zero reuses the depth attachment across submissions.
+    gpu::barrier(
+        commands, gpu::Stage::depth_stencil_tests,
+        gpu::Access::depth_stencil_write, gpu::Stage::depth_stencil_tests,
+        gpu::Access::depth_stencil_read | gpu::Access::depth_stencil_write);
+    gpu::set_texture_descriptor_heap(commands, model_textures_);
+    gpu::set_sampler_descriptor_heap(commands, model_samplers_);
+    pass.depth = {.render_view = depth_.view,
+                  .load = gpu::LoadOp::clear,
+                  .store = gpu::StoreOp::discard};
+  }
+  gpu::begin_render_pass(commands, pass);
   gpu::bind_pso(commands, scene_pso_);
-  gpu::draw(commands, root, 3);
+  if (model) {
+    gpu::set_depth_stencil(commands, {.depth_test = true, .depth_write = true});
+    gpu::draw_indexed(commands, root, gpu::gpu_range(model_indices_),
+                      gpu::IndexType::uint32, model_index_count_);
+    // At depth 1 the sky shades only the pixels the model didn't cover.
+    gpu::bind_pso(commands, skybox_pso_);
+    gpu::set_depth_stencil(
+        commands,
+        {.depth_test = true, .depth_compare = gpu::CompareOp::less_equal});
+    gpu::draw(commands, root, 3);
+  } else {
+    gpu::draw(commands, root, 3);
+  }
   gpu::end_render_pass(commands);
 }
 
@@ -376,10 +613,9 @@ void TriangleRenderer::draw_smaa(gpu::CommandBuffer *commands, const void *root,
                gpu::Stage::color_output, gpu::Access::color_write);
   gpu::barrier(commands, gpu::Stage::color_output, gpu::Access::color_write,
                gpu::Stage::color_output, gpu::Access::color_write);
+  draw_scene(commands, root, color_.view);
   gpu::set_texture_descriptor_heap(commands, textures_);
   gpu::set_sampler_descriptor_heap(commands, samplers_);
-
-  draw_scene(commands, root, color_.view);
   make_color_visible(commands);
   fullscreen_pass(commands, root, edges_.view, edge_pso_, gpu::LoadOp::clear);
   make_color_visible(commands);
@@ -395,7 +631,8 @@ void TriangleRenderer::draw_smaa(gpu::CommandBuffer *commands, const void *root,
   }
 }
 
-FrameStatus TriangleRenderer::draw_frame(float offset_uv) {
+FrameStatus TriangleRenderer::draw_frame(float offset_uv,
+                                         float elapsed_seconds) {
   if (completion_.value >= frames_.size()) {
     gpu::wait_timeline({.semaphore = completion_.semaphore,
                         .value = completion_.value - frames_.size() + 1});
@@ -410,7 +647,8 @@ FrameStatus TriangleRenderer::draw_frame(float offset_uv) {
   }
 
   const bool off = antialiasing_ == Antialiasing::off;
-  if (!off && !resize_targets(commands, frame.extent)) {
+  if ((!off || model_index_count_ != 0) &&
+      !resize_targets(commands, frame.extent)) {
     // NoGraphicsAPI requires every acquired image to be presented, even
     // if we cannot allocate the size-dependent offscreen textures.
     gpu::begin_render_pass(commands,
@@ -418,8 +656,7 @@ FrameStatus TriangleRenderer::draw_frame(float offset_uv) {
                                         .load = gpu::LoadOp::clear}}});
     gpu::end_render_pass(commands);
     present(commands);
-    SDL_LogError(SDL_LOG_CATEGORY_RENDER,
-                 "Could not create SMAA render targets");
+    SDL_LogError(SDL_LOG_CATEGORY_RENDER, "Could not create render targets");
     return FrameStatus::error;
   }
 
@@ -428,12 +665,37 @@ FrameStatus TriangleRenderer::draw_frame(float offset_uv) {
   TriangleFrame root{};
   root.transform.x = 2.0F * offset_uv;
   root.metrics = {1.0F / width, 1.0F / height, width, height};
+  if (model_index_count_ != 0) {
+    update_camera(elapsed_seconds);
+    root.skybox_slot = static_cast<uint32>(base_colors_.size());
+    root.model_vertices =
+        reinterpret_cast<ModelVertex *>(model_vertices_.range.gpu);
+    // Keep a 50-degree FOV on the shorter axis to fit the normalized model
+    // in both landscape and portrait windows.
+    const float focal_length =
+        1.0F / std::tan(25.0F * std::numbers::pi_v<float> / 180.0F);
+    root.camera_projection = {focal_length * std::min(1.0F, height / width),
+                              focal_length * std::min(1.0F, width / height),
+                              3.4F, 0.1F};
+
+    const float sin_yaw = std::sin(camera_yaw_);
+    const float cos_yaw = std::cos(camera_yaw_);
+    const float sin_pitch = std::sin(camera_pitch_);
+    const float cos_pitch = std::cos(camera_pitch_);
+    root.camera_right = {cos_yaw, 0.0F, -sin_yaw, 0.0F};
+    // Clip Y points down, and clip Z increases away from the camera.
+    root.camera_down = {sin_yaw * sin_pitch, -cos_pitch, cos_yaw * sin_pitch,
+                        0.0F};
+    root.camera_forward = {-sin_yaw * cos_pitch, -sin_pitch,
+                           -cos_yaw * cos_pitch, 0.0F};
+  }
   const bool temporal = antialiasing_ == Antialiasing::smaa_t2x;
   if (temporal) {
     // Clip displacement is opposite the raster sample position.
     const float jitter = phase_ == 0 ? -0.5F : 0.5F;
-    root.transform.x += jitter * root.metrics.x;
-    root.transform.y = jitter * root.metrics.y;
+    root.clip_jitter = {jitter * root.metrics.x, jitter * root.metrics.y};
+    root.transform.x += root.clip_jitter.x;
+    root.transform.y = root.clip_jitter.y;
     root.transform.z = history_valid_ ? offset_uv - previous_offset_uv_ : 0.0F;
     const float index = static_cast<float>(phase_ + 1);
     root.subsample_indices = {index, index, index, 0.0F};
@@ -461,6 +723,37 @@ void TriangleRenderer::present(gpu::CommandBuffer *commands) {
   ++completion_.value;
   gpu::submit_and_present(device_,
                           {.commands = {commands}, .completion = completion_});
+}
+
+void TriangleRenderer::orbit_camera(float yaw_delta, float pitch_delta) {
+  if (model_index_count_ == 0)
+    return;
+  target_yaw_ = std::remainder(target_yaw_ + yaw_delta, full_turn);
+  target_pitch_ = std::clamp(target_pitch_ + pitch_delta, -pitch_limit, pitch_limit);
+}
+
+void TriangleRenderer::update_camera(float elapsed_seconds) {
+  if (camera_yaw_ == target_yaw_ && camera_pitch_ == target_pitch_)
+    return;
+
+  // Mouse reports can be coarser than rendered frames. Ease both the sky and
+  // model toward the same pose so a report doesn't jerk the whole background.
+  constexpr float response_seconds = 0.035F;
+  constexpr float snap_angle = 0.0001F;
+  const float blend = -std::expm1(-elapsed_seconds / response_seconds);
+  const float yaw_delta = std::remainder(target_yaw_ - camera_yaw_, full_turn);
+  const float yaw = std::abs(yaw_delta) < snap_angle
+                        ? target_yaw_
+                        : std::remainder(camera_yaw_ + yaw_delta * blend, full_turn);
+  const float pitch = std::abs(target_pitch_ - camera_pitch_) < snap_angle
+                          ? target_pitch_
+                          : std::lerp(camera_pitch_, target_pitch_, blend);
+  if (yaw == camera_yaw_ && pitch == camera_pitch_)
+    return;
+  camera_yaw_ = yaw;
+  camera_pitch_ = pitch;
+  // The temporal velocity only describes the scene animation, not orbiting.
+  reset_history();
 }
 
 void TriangleRenderer::reset_history() {

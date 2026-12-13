@@ -34,6 +34,7 @@
       "displayName": "Linux SDL3/Vulkan triangle",
       "inherits": "linux",
       "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
         "PROTOENGINE_BUILD_TRIANGLE": true
       }
     },

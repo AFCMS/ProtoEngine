@@ -2,16 +2,20 @@
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#include <chrono>
 #include <stdlib.h>
+#include <string>
 
 namespace {
 
 constexpr gpu::Format swapchain_format = gpu::Format::bgra8_srgb;
+constexpr float orbit_radians_per_pixel = 0.01F;
 
 struct Options {
   Antialiasing aa = Antialiasing::off;
   bool vsync = true;
   bool animate = false;
+  const char *model = nullptr;
 };
 
 void log_graphics_error(const char *message, bool fatal) noexcept {
@@ -78,8 +82,20 @@ int show_triangle(SDL_Window *window, const Options &options) {
   }
 
   gpu::set_error_callback(log_graphics_error);
+  std::string bundled_model;
+  const char *model_path = options.model;
+  if (model_path && *model_path == '\0') {
+    const char *base_path = SDL_GetBasePath();
+    if (!base_path) {
+      SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                   "Could not locate bundled model: %s", SDL_GetError());
+      return EXIT_FAILURE;
+    }
+    bundled_model = std::string(base_path) + "models/cube.gltf";
+    model_path = bundled_model.c_str();
+  }
   TriangleRenderer renderer(options.aa);
-  if (!renderer.initialize(description))
+  if (!renderer.initialize(description, model_path))
     return EXIT_FAILURE;
 
   SDL_Log("Rendering with %s (%s, vsync %s, %s)", renderer.device_name(),
@@ -87,12 +103,26 @@ int show_triangle(SDL_Window *window, const Options &options) {
           aa_name(options.aa));
 
   const Uint64 start = SDL_GetTicks();
+  auto previous_frame = std::chrono::steady_clock::now();
   for (;;) {
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_EVENT_QUIT ||
           event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
         return EXIT_SUCCESS;
+      if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F &&
+          !event.key.repeat) {
+        const bool fullscreen =
+            (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+        if (!SDL_SetWindowFullscreen(window, !fullscreen))
+          SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "Could not toggle fullscreen: %s",
+                      SDL_GetError());
+      }
+      if (event.type == SDL_EVENT_MOUSE_MOTION &&
+          (event.motion.state & SDL_BUTTON_LMASK) != 0) {
+        renderer.orbit_camera(-event.motion.xrel * orbit_radians_per_pixel,
+                              event.motion.yrel * orbit_radians_per_pixel);
+      }
 #if defined(__linux__)
       if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
         native_window.extent = {
@@ -117,8 +147,11 @@ int show_triangle(SDL_Window *window, const Options &options) {
                                    static_cast<float>(elapsed) / period_ms);
     }
 
-    switch (renderer.draw_frame(offset_uv)) {
+    const auto frame_time = std::chrono::steady_clock::now();
+    const std::chrono::duration<float> frame_interval = frame_time - previous_frame;
+    switch (renderer.draw_frame(offset_uv, frame_interval.count())) {
     case FrameStatus::submitted:
+      previous_frame = frame_time;
       break;
     case FrameStatus::unavailable:
       SDL_WaitEventTimeout(nullptr, 16);
@@ -139,6 +172,10 @@ int main(int argc, char **argv) {
       options.vsync = false;
     else if (SDL_strcmp(arg, "--animate") == 0)
       options.animate = true;
+    else if (SDL_strcmp(arg, "--model") == 0)
+      options.model = "";
+    else if (SDL_strncmp(arg, "--model=", 8) == 0 && arg[8] != '\0')
+      options.model = arg + 8;
     else if (SDL_strcmp(arg, "--aa=off") == 0)
       options.aa = Antialiasing::off;
     else if (SDL_strcmp(arg, "--aa=1x") == 0)
@@ -148,7 +185,7 @@ int main(int argc, char **argv) {
     else {
       SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                    "Usage: protoengine_triangle [--no-vsync] [--animate] "
-                   "[--aa=off|1x|t2x]");
+                   "[--aa=off|1x|t2x] [--model[=path.gltf|path.glb]]");
       return EXIT_FAILURE;
     }
   }

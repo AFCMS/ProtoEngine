@@ -18,6 +18,14 @@ enum class SmaaTexture : uint8 {
 
 enum class SmaaSampler : uint8 { linear_clamp, point_clamp, count };
 
+struct ModelVertex {
+  float4 position;
+  float4 base_color;
+  float2 uv;
+  uint32 texture;
+  uint32 padding;
+};
+
 struct TriangleFrame {
   float4
       transform;  // Clip-space translation in xy, unjittered UV velocity in zw.
@@ -26,18 +34,34 @@ struct TriangleFrame {
   uint32 current_history;
   uint32 previous_history;
   uint32 history_valid;
-  uint32 padding;
+  uint32 skybox_slot;
+  ModelVertex *model_vertices;
+  float2 clip_jitter;
+  float4
+      camera_projection; // (clip scale X, clip scale Y, distance, near plane)
+  float4 camera_right;
+  float4 camera_down;
+  float4 camera_forward;
 };
 
 #if !defined(__SLANG__)
 #include <stddef.h>
 
-static_assert(sizeof(TriangleFrame) == 64);
+static_assert(sizeof(ModelVertex) == 48);
+static_assert(offsetof(ModelVertex, texture) == 40);
+static_assert(sizeof(TriangleFrame) == 144);
 static_assert(offsetof(TriangleFrame, metrics) == 16);
 static_assert(offsetof(TriangleFrame, subsample_indices) == 32);
 static_assert(offsetof(TriangleFrame, current_history) == 48);
 static_assert(offsetof(TriangleFrame, previous_history) == 52);
 static_assert(offsetof(TriangleFrame, history_valid) == 56);
+static_assert(offsetof(TriangleFrame, skybox_slot) == 60);
+static_assert(offsetof(TriangleFrame, model_vertices) == 64);
+static_assert(offsetof(TriangleFrame, clip_jitter) == 72);
+static_assert(offsetof(TriangleFrame, camera_projection) == 80);
+static_assert(offsetof(TriangleFrame, camera_right) == 96);
+static_assert(offsetof(TriangleFrame, camera_down) == 112);
+static_assert(offsetof(TriangleFrame, camera_forward) == 128);
 #endif
 
 #endif
