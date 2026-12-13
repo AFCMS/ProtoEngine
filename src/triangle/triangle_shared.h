@@ -1,11 +1,13 @@
 #ifndef PROTOENGINE_TRIANGLE_SHARED_H
 #define PROTOENGINE_TRIANGLE_SHARED_H
 
+#include "display_output.h"
+#include "gt7_shared.h"
 #include <NoGraphicsAPIUtility/shader_types.h>
 
 enum class SmaaTexture : uint8 {
   color_linear,
-  color_encoded,
+  resolved,
   velocity,
   edges,
   weights,
@@ -42,6 +44,12 @@ struct TriangleFrame {
   float4 camera_right;
   float4 camera_down;
   float4 camera_forward;
+  uint32 output_slot;
+  float exposure_gain;
+  OutputEncoding output_encoding;
+  DisplayPatch display_patch;
+  uint32 output_padding[2];
+  Gt7Parameters gt7;
 };
 
 #if !defined(__SLANG__)
@@ -49,7 +57,7 @@ struct TriangleFrame {
 
 static_assert(sizeof(ModelVertex) == 48);
 static_assert(offsetof(ModelVertex, texture) == 40);
-static_assert(sizeof(TriangleFrame) == 144);
+static_assert(sizeof(TriangleFrame) == 208);
 static_assert(offsetof(TriangleFrame, metrics) == 16);
 static_assert(offsetof(TriangleFrame, subsample_indices) == 32);
 static_assert(offsetof(TriangleFrame, current_history) == 48);
@@ -62,6 +70,11 @@ static_assert(offsetof(TriangleFrame, camera_projection) == 80);
 static_assert(offsetof(TriangleFrame, camera_right) == 96);
 static_assert(offsetof(TriangleFrame, camera_down) == 112);
 static_assert(offsetof(TriangleFrame, camera_forward) == 128);
+static_assert(offsetof(TriangleFrame, output_slot) == 144);
+static_assert(offsetof(TriangleFrame, exposure_gain) == 148);
+static_assert(offsetof(TriangleFrame, output_encoding) == 152);
+static_assert(offsetof(TriangleFrame, display_patch) == 156);
+static_assert(offsetof(TriangleFrame, gt7) == 176);
 #endif
 
 #endif

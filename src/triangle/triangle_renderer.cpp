@@ -1,4 +1,5 @@
 #include "triangle_renderer.hpp"
+#include "gt7.hpp"
 #include "model_asset.hpp"
 #include "triangle_shared.h"
 
@@ -16,13 +17,16 @@ namespace {
 
 constexpr auto target_usage =
     gpu::TextureUsage::sampled | gpu::TextureUsage::color_attachment;
+constexpr auto scene_usage = target_usage | gpu::TextureUsage::transfer_source;
+constexpr auto attachment_usages = gpu::TextureUsage::color_attachment |
+                                   gpu::TextureUsage::depth_stencil_attachment;
 constexpr auto lookup_usage =
     gpu::TextureUsage::sampled | gpu::TextureUsage::transfer_destination;
-constexpr auto color_format = gpu::Format::rgba8_srgb;
 constexpr auto velocity_format = gpu::Format::rg16_float;
 constexpr auto weights_format = gpu::Format::rgba8_unorm;
-constexpr auto history_format = gpu::Format::rgba16_float;
 constexpr auto depth_format = gpu::Format::d32_float;
+constexpr auto depth_read_write =
+    gpu::Access::depth_stencil_read | gpu::Access::depth_stencil_write;
 constexpr float full_turn = 2.0F * std::numbers::pi_v<float>;
 constexpr float pitch_limit = 85.0F * full_turn / 360.0F;
 constexpr gpu::uint32x3 area_extent{160, 560, 1};
@@ -31,6 +35,23 @@ constexpr size_t area_size = size_t{area_extent.x} * area_extent.y * 2;
 constexpr size_t search_size = size_t{search_extent.x} * search_extent.y;
 constexpr SmaaTexture history_slots[] = {SmaaTexture::history_0,
                                          SmaaTexture::history_1};
+
+struct HdrPair {
+  OutputEncoding encoding;
+  gpu::Format format;
+  gpu::ColorSpace color_space;
+  const char *name;
+};
+
+constexpr std::array hdr_pairs{
+    HdrPair{OutputEncoding::scrgb, gpu::Format::rgba16_float,
+            gpu::ColorSpace::extended_srgb_linear,
+            "RGBA16F / extended-sRGB-linear"},
+    HdrPair{OutputEncoding::hdr10, gpu::Format::rgb10a2_unorm,
+            gpu::ColorSpace::hdr10_st2084, "A2B10G10R10 / BT.2020-PQ"},
+    HdrPair{OutputEncoding::hdr10, gpu::Format::bgr10a2_unorm,
+            gpu::ColorSpace::hdr10_st2084, "A2R10G10B10 / BT.2020-PQ"},
+};
 
 struct Asset {
   std::unique_ptr<void, decltype(&SDL_free)> bytes{nullptr, SDL_free};
@@ -87,11 +108,9 @@ gpu::PSO *create_pipeline(gpu::Device *device, const gpu::ShaderStage &vertex,
 }
 
 void describe_sampled(gpu::TextureDescriptorHeap *heap, SmaaTexture slot,
-                      gpu::Texture *texture,
-                      gpu::Format format = gpu::Format::undefined) {
+                      gpu::Texture *texture) {
   gpu::write_texture_descriptor(heap, static_cast<uint32>(slot), texture,
-                                gpu::TextureDescriptorType::sampled,
-                                {.format = format});
+                                gpu::TextureDescriptorType::sampled);
 }
 
 void make_color_visible(gpu::CommandBuffer *commands) {
@@ -123,9 +142,6 @@ bool TriangleRenderer::Image::create(gpu::Device *device,
   texture = gpu::create_texture(device, desc, heap, 0);
   if (!texture)
     return false;
-  constexpr auto attachment_usages =
-      gpu::TextureUsage::color_attachment |
-      gpu::TextureUsage::depth_stencil_attachment;
   if ((static_cast<uint32>(desc.usage) &
        static_cast<uint32>(attachment_usages)) != 0) {
     view = gpu::create_render_view(texture);
@@ -163,6 +179,9 @@ TriangleRenderer::~TriangleRenderer() {
   gpu::destroy_pso(weights_pso_);
   gpu::destroy_pso(neighborhood_pso_);
   gpu::destroy_pso(resolve_pso_);
+  for (auto *pipeline : output_pipelines_)
+    gpu::destroy_pso(pipeline);
+  gpu::destroy_pso(gt7_probe_pso_);
   for (const auto &frame : frames_) {
     gpu::destroy_command_pool(frame.commands);
     gpu::destroy_gpu_heap(frame.root);
@@ -176,6 +195,13 @@ bool TriangleRenderer::initialize(const gpu::DeviceDesc &desc,
   device_ = gpu::create_device(desc).device;
   if (!device_)
     return false;
+  // Vulkan mandates linear filtering for optimal RGBA16F; also check the
+  // sampled, attachment and transfer usages of the actual device.
+  if (!gpu::supports_texture_format(device_, scene_format, scene_usage)) {
+    SDL_LogError(SDL_LOG_CATEGORY_RENDER,
+                 "RGBA16F scene targets are unsupported");
+    return false;
+  }
 
   completion_.semaphore = gpu::create_timeline_semaphore(device_);
   if (!completion_.semaphore)
@@ -189,7 +215,12 @@ bool TriangleRenderer::initialize(const gpu::DeviceDesc &desc,
 
   if (model_path && (!upload_model(model_path) || !upload_skybox()))
     return false;
-  if (!create_pipelines(desc.swapchain_format))
+  const bool offscreen = !desc.window;
+  sdr_format_ = offscreen ? capture_format : desc.swapchain_format;
+  surface_format_ = sdr_format_;
+  gt7_sdr_ = gt7::sdr_parameters();
+  exposure_gain_ = std::exp2(exposure_ev_);
+  if (!create_pipelines(sdr_format_, offscreen))
     return false;
   if (antialiasing_ == Antialiasing::off)
     return true;
@@ -213,18 +244,52 @@ bool TriangleRenderer::initialize(const gpu::DeviceDesc &desc,
   return upload_lookup_textures();
 }
 
-bool TriangleRenderer::create_pipelines(gpu::Format output_format) {
+bool TriangleRenderer::create_pipelines(gpu::Format output_format,
+                                        bool offscreen) {
+  if (output_format != gpu::Format::bgra8_srgb &&
+      output_format != gpu::Format::rgba8_srgb) {
+    SDL_LogError(SDL_LOG_CATEGORY_RENDER,
+                 "SDR output needs an sRGB attachment");
+    return false;
+  }
   const bool temporal = antialiasing_ == Antialiasing::smaa_t2x;
   const bool off = antialiasing_ == Antialiasing::off;
   const gpu::ColorTargetDesc scene_targets[] = {
-      {.format = off ? output_format : color_format},
+      {.format = scene_format},
       {.format = velocity_format},
   };
   const bool model = model_index_count_ != 0;
+  const auto fullscreen = load_asset("fullscreen.vert.shader");
+  const auto fullscreen_stage = fullscreen.stage("fullscreenMain");
+  constexpr ShaderEntry output_fragment{"output.frag.shader", "outputMain"};
+  auto &sdr = output_pipelines_[static_cast<size_t>(output_format)];
+  sdr = create_pipeline(device_, fullscreen_stage, output_fragment,
+                        {{.format = output_format}});
+  if (!sdr)
+    return false;
+  if (offscreen) {
+    auto &linear = output_pipelines_[static_cast<size_t>(scene_format)];
+    linear = create_pipeline(device_, fullscreen_stage, output_fragment,
+                             {{.format = scene_format}});
+    const auto probe = load_asset("gt7_probe.comp.shader");
+    if (!linear || !probe.bytes)
+      return false;
+    gt7_probe_pso_ = gpu::create_compute_pso(device_, probe.stage("gt7Probe"));
+    if (!gt7_probe_pso_)
+      return false;
+  }
+
   const auto scene =
-      load_asset(model ? "model.vert.shader" : "triangle.vert.shader");
+      fixture_ == Fixture::none
+          ? load_asset(model ? "model.vert.shader" : "triangle.vert.shader")
+          : Asset{};
   ShaderEntry scene_fragment;
-  if (model)
+  if (fixture_ != Fixture::none)
+    scene_fragment =
+        temporal
+            ? ShaderEntry{"hdr_fixture_temporal.frag.shader", "fixtureTemporal"}
+            : ShaderEntry{"hdr_fixture.frag.shader", "fixtureMain"};
+  else if (model)
     scene_fragment =
         temporal ? ShaderEntry{"model_temporal.frag.shader", "modelTemporal"}
                  : ShaderEntry{"model.frag.shader", "modelFragment"};
@@ -232,10 +297,13 @@ bool TriangleRenderer::create_pipelines(gpu::Format output_format) {
     scene_fragment =
         temporal ? ShaderEntry{"scene_temporal.frag.shader", "sceneTemporal"}
                  : ShaderEntry{"triangle.frag.shader", "fragmentMain"};
-  scene_pso_ = create_pipeline(
-      device_, scene.stage(model ? "modelVertex" : "vertexMain"),
-      scene_fragment, {scene_targets, temporal ? 2U : 1U},
-      model ? depth_format : gpu::Format::undefined);
+  scene_pso_ =
+      create_pipeline(device_,
+                      fixture_ == Fixture::none
+                          ? scene.stage(model ? "modelVertex" : "vertexMain")
+                          : fullscreen_stage,
+                      scene_fragment, {scene_targets, temporal ? 2U : 1U},
+                      model ? depth_format : gpu::Format::undefined);
   if (!scene_pso_)
     return false;
   if (model) {
@@ -256,8 +324,6 @@ bool TriangleRenderer::create_pipelines(gpu::Format output_format) {
            .size)
     edge_format_ = weights_format;
 
-  const auto fullscreen = load_asset("smaa.vert.shader");
-  const auto fullscreen_stage = fullscreen.stage("fullscreenMain");
   edge_pso_ = create_pipeline(device_, fullscreen_stage,
                               {"smaa_edges.frag.shader", "edgesMain"},
                               {{.format = edge_format_}});
@@ -269,13 +335,134 @@ bool TriangleRenderer::create_pipelines(gpu::Format output_format) {
                       {temporal ? "smaa_neighborhood_temporal.frag.shader"
                                 : "smaa_neighborhood.frag.shader",
                        "neighborhoodMain"},
-                      {{.format = temporal ? history_format : output_format}});
+                      {{.format = scene_format}});
   if (temporal)
     resolve_pso_ = create_pipeline(device_, fullscreen_stage,
                                    {"smaa_resolve.frag.shader", "resolveMain"},
-                                   {{.format = output_format}});
+                                   {{.format = scene_format}});
   return edge_pso_ && weights_pso_ && neighborhood_pso_ &&
          (!temporal || resolve_pso_);
+}
+
+bool TriangleRenderer::prepare_output_pipeline(gpu::Format format) {
+  auto &pipeline = output_pipelines_[static_cast<size_t>(format)];
+  if (!pipeline) {
+    const auto fullscreen = load_asset("fullscreen.vert.shader");
+    pipeline = create_pipeline(device_, fullscreen.stage("fullscreenMain"),
+                               {"output.frag.shader", "outputMain"},
+                               {{.format = format}});
+  }
+  return pipeline != nullptr;
+}
+
+const char *output_name(OutputEncoding encoding) {
+  switch (encoding) {
+  case OutputEncoding::sdr:
+    return "SDR (sRGB)";
+  case OutputEncoding::scrgb:
+    return "HDR (FP16 scRGB)";
+  case OutputEncoding::hdr10:
+    return "HDR10 (BT.2020/PQ)";
+  }
+  return "Unknown";
+}
+
+OutputEncoding TriangleRenderer::output_encoding() const {
+  switch (surface_space_) {
+  case gpu::ColorSpace::extended_srgb_linear:
+    return OutputEncoding::scrgb;
+  case gpu::ColorSpace::hdr10_st2084:
+    return OutputEncoding::hdr10;
+  case gpu::ColorSpace::srgb:
+    return OutputEncoding::sdr;
+  }
+  return OutputEncoding::sdr;
+}
+
+gpu::Error TriangleRenderer::configure_output(OutputEncoding requested,
+                                              float peak_nits) {
+  const bool calibrated = peak_nits >= 250.0F && peak_nits <= 10000.0F;
+  if (requested != OutputEncoding::sdr) {
+    const HdrPair *selected = nullptr;
+    for (const auto &pair : hdr_pairs) {
+      const bool advertised = gpu::supports_swapchain_format(
+          device_, pair.format, pair.color_space);
+      SDL_Log("Surface pair %s: %s", pair.name,
+              advertised ? "advertised" : "not advertised");
+      if (!selected && advertised && pair.encoding == requested &&
+          (calibrated || fixture_ == Fixture::hdr_patches) &&
+          prepare_output_pipeline(pair.format))
+        selected = &pair;
+    }
+
+    if (selected) {
+      if (calibrated)
+        gt7_hdr_ = gt7::hdr_parameters(peak_nits);
+      if (surface_format_ != selected->format ||
+          surface_space_ != selected->color_space) {
+        gpu::wait_idle(device_);
+        const auto error = gpu::set_swapchain_format(device_, selected->format,
+                                                     selected->color_space);
+        if (error == gpu::Error::out_of_date ||
+            error == gpu::Error::device_lost)
+          return error;
+        if (error == gpu::Error::none) {
+          surface_format_ = selected->format;
+          surface_space_ = selected->color_space;
+        } else {
+          SDL_LogWarn(SDL_LOG_CATEGORY_RENDER,
+                      "Could not create %s swapchain (error %d)",
+                      selected->name, static_cast<int>(error));
+          selected = nullptr;
+        }
+      }
+    }
+
+    if (selected) {
+      SDL_Log("Selected %s", selected->name);
+      if (requested == OutputEncoding::hdr10 && calibrated &&
+          fixture_ != Fixture::hdr_patches) {
+        // Nominal authored BT.2020/D65 volume and configured rendering peak.
+        // Actual display primaries, mastering black, MaxCLL and MaxFALL are
+        // not inferred from the panel or from the curve.
+        const bool sent =
+            gpu::set_hdr_metadata(device_, {.red_x = 0.708F,
+                                            .red_y = 0.292F,
+                                            .green_x = 0.170F,
+                                            .green_y = 0.797F,
+                                            .blue_x = 0.131F,
+                                            .blue_y = 0.046F,
+                                            .white_x = 0.3127F,
+                                            .white_y = 0.3290F,
+                                            .max_luminance = peak_nits,
+                                            .min_luminance = 0.0F,
+                                            .max_content_light = 0.0F,
+                                            .max_frame_average_light = 0.0F});
+        SDL_Log("HDR10 mastering metadata: %s",
+                sent ? "BT.2020/D65, configured peak"
+                     : "extension unavailable");
+      }
+      return gpu::Error::none;
+    }
+
+    SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "%s -> SDR: %s",
+                output_name(requested),
+                !calibrated && fixture_ != Fixture::hdr_patches
+                    ? "no calibrated peak in the GT7 range (250–10000 nits)"
+                    : "no usable format / color-space pair");
+  }
+
+  if (surface_space_ != gpu::ColorSpace::srgb) {
+    gpu::wait_idle(device_);
+    const auto error =
+        gpu::set_swapchain_format(device_, sdr_format_, gpu::ColorSpace::srgb);
+    if (error != gpu::Error::none)
+      return error;
+    surface_format_ = sdr_format_;
+    surface_space_ = gpu::ColorSpace::srgb;
+  }
+  SDL_Log("Selected SDR sRGB swapchain");
+  return gpu::Error::none;
 }
 
 bool TriangleRenderer::upload_model(const char *path) {
@@ -306,7 +493,7 @@ bool TriangleRenderer::upload_model(const char *path) {
     if (!image.create(device_, {.extent = source.extent,
                                 .mip_levels = static_cast<uint32>(
                                     source.mip_offsets.size()),
-                                .format = color_format,
+                                .format = gpu::Format::rgba8_srgb,
                                 .usage = lookup_usage}))
       return false;
     gpu::write_texture_descriptor(
@@ -497,55 +684,38 @@ bool TriangleRenderer::resize_targets(gpu::CommandBuffer *commands,
       return false;
     gpu::initialize_texture(commands, depth_.texture);
   }
-  if (antialiasing_ == Antialiasing::off) {
-    extent_ = extent;
-    return true;
-  }
-  if (!color_.create(device_, {.extent = size,
-                               .format = color_format,
-                               .srgb_views = true,
-                               .usage = target_usage}) ||
-      !edges_.create(
-          device_,
-          {.extent = size, .format = edge_format_, .usage = target_usage}) ||
-      !weights_.create(
-          device_,
-          {.extent = size, .format = weights_format, .usage = target_usage}))
-    return false;
-  const bool temporal = antialiasing_ == Antialiasing::smaa_t2x;
-  if (temporal) {
-    if (!velocity_.create(
-            device_,
-            {.extent = size, .format = velocity_format, .usage = target_usage}))
-      return false;
-    for (auto &image : history_)
-      if (!image.create(device_, {.extent = size,
-                                  .format = history_format,
-                                  .usage = target_usage}))
-        return false;
-  }
-
   textures_ = gpu::create_texture_descriptor_heap(
       device_, static_cast<uint32>(SmaaTexture::count));
   if (!textures_)
     return false;
-  describe_sampled(textures_, SmaaTexture::area, area_.texture);
-  describe_sampled(textures_, SmaaTexture::search, search_.texture);
-  describe_sampled(textures_, SmaaTexture::color_linear, color_.texture);
-  describe_sampled(textures_, SmaaTexture::color_encoded, color_.texture,
-                   gpu::Format::rgba8_unorm);
-  describe_sampled(textures_, SmaaTexture::edges, edges_.texture);
-  describe_sampled(textures_, SmaaTexture::weights, weights_.texture);
-  gpu::initialize_texture(commands, color_.texture);
-  gpu::initialize_texture(commands, edges_.texture);
-  gpu::initialize_texture(commands, weights_.texture);
-  if (temporal) {
-    describe_sampled(textures_, SmaaTexture::velocity, velocity_.texture);
-    gpu::initialize_texture(commands, velocity_.texture);
+  const auto make_target = [&](Image &image, SmaaTexture slot,
+                               gpu::Format format,
+                               gpu::TextureUsage usage = target_usage) {
+    if (!image.create(device_,
+                      {.extent = size, .format = format, .usage = usage}))
+      return false;
+    describe_sampled(textures_, slot, image.texture);
+    gpu::initialize_texture(commands, image.texture);
+    return true;
+  };
+  if (!make_target(color_, SmaaTexture::color_linear, scene_format,
+                   scene_usage))
+    return false;
+  if (antialiasing_ != Antialiasing::off) {
+    describe_sampled(textures_, SmaaTexture::area, area_.texture);
+    describe_sampled(textures_, SmaaTexture::search, search_.texture);
+    if (!make_target(resolved_, SmaaTexture::resolved, scene_format,
+                     scene_usage) ||
+        !make_target(edges_, SmaaTexture::edges, edge_format_) ||
+        !make_target(weights_, SmaaTexture::weights, weights_format))
+      return false;
+  }
+  if (antialiasing_ == Antialiasing::smaa_t2x) {
+    if (!make_target(velocity_, SmaaTexture::velocity, velocity_format))
+      return false;
     for (unsigned index = 0; index < history_.size(); ++index) {
-      describe_sampled(textures_, history_slots[index],
-                       history_[index].texture);
-      gpu::initialize_texture(commands, history_[index].texture);
+      if (!make_target(history_[index], history_slots[index], scene_format))
+        return false;
     }
   }
   extent_ = extent;
@@ -555,6 +725,7 @@ bool TriangleRenderer::resize_targets(gpu::CommandBuffer *commands,
 void TriangleRenderer::destroy_targets() {
   depth_.destroy();
   color_.destroy();
+  resolved_.destroy();
   edges_.destroy();
   weights_.destroy();
   velocity_.destroy();
@@ -563,24 +734,22 @@ void TriangleRenderer::destroy_targets() {
 }
 
 void TriangleRenderer::draw_scene(gpu::CommandBuffer *commands,
-                                  const void *root,
-                                  gpu::RenderView *output) const {
+                                  const void *root) const {
   const bool model = model_index_count_ != 0;
   const auto load = model ? gpu::LoadOp::discard : gpu::LoadOp::clear;
   const gpu::ColorAttachment attachments[] = {
-      {.render_view = output,
+      {.render_view = color_.view,
        .load = load,
-       .clear = {.x = 0.012F, .y = 0.016F, .z = 0.026F}},
+       .clear = {.x = 0.012F, .y = 0.016F, .z = 0.026F, .w = 1.0F}},
       {.render_view = velocity_.view, .load = load},
   };
   const bool temporal = antialiasing_ == Antialiasing::smaa_t2x;
   gpu::RenderingDesc pass{.colors = {attachments, temporal ? 2U : 1U}};
   if (model) {
     // Queue zero reuses the depth attachment across submissions.
-    gpu::barrier(
-        commands, gpu::Stage::depth_stencil_tests,
-        gpu::Access::depth_stencil_write, gpu::Stage::depth_stencil_tests,
-        gpu::Access::depth_stencil_read | gpu::Access::depth_stencil_write);
+    gpu::barrier(commands, gpu::Stage::depth_stencil_tests,
+                 gpu::Access::depth_stencil_write,
+                 gpu::Stage::depth_stencil_tests, depth_read_write);
     gpu::set_texture_descriptor_heap(commands, model_textures_);
     gpu::set_sampler_descriptor_heap(commands, model_samplers_);
     pass.depth = {.render_view = depth_.view,
@@ -605,17 +774,8 @@ void TriangleRenderer::draw_scene(gpu::CommandBuffer *commands,
   gpu::end_render_pass(commands);
 }
 
-void TriangleRenderer::draw_smaa(gpu::CommandBuffer *commands, const void *root,
-                                 gpu::RenderView *output) const {
-  // Queue zero reuses the images across submissions. Complete all prior
-  // fragment reads and color writes before the next attachment overwrites.
-  gpu::barrier(commands, gpu::Stage::fragment, gpu::Access::shader_read,
-               gpu::Stage::color_output, gpu::Access::color_write);
-  gpu::barrier(commands, gpu::Stage::color_output, gpu::Access::color_write,
-               gpu::Stage::color_output, gpu::Access::color_write);
-  draw_scene(commands, root, color_.view);
-  gpu::set_texture_descriptor_heap(commands, textures_);
-  gpu::set_sampler_descriptor_heap(commands, samplers_);
+void TriangleRenderer::draw_smaa(gpu::CommandBuffer *commands,
+                                 const void *root) const {
   make_color_visible(commands);
   fullscreen_pass(commands, root, edges_.view, edge_pso_, gpu::LoadOp::clear);
   make_color_visible(commands);
@@ -625,14 +785,16 @@ void TriangleRenderer::draw_smaa(gpu::CommandBuffer *commands, const void *root,
   if (antialiasing_ == Antialiasing::smaa_t2x) {
     fullscreen_pass(commands, root, history_[phase_].view, neighborhood_pso_);
     make_color_visible(commands);
-    fullscreen_pass(commands, root, output, resolve_pso_);
+    fullscreen_pass(commands, root, resolved_.view, resolve_pso_);
   } else {
-    fullscreen_pass(commands, root, output, neighborhood_pso_);
+    fullscreen_pass(commands, root, resolved_.view, neighborhood_pso_);
   }
 }
 
-FrameStatus TriangleRenderer::draw_frame(float offset_uv,
-                                         float elapsed_seconds) {
+FrameStatus
+TriangleRenderer::draw_frame(float offset_uv,
+                             std::chrono::duration<float> frame_interval,
+                             DisplayPatch patch) {
   if (completion_.value >= frames_.size()) {
     gpu::wait_timeline({.semaphore = completion_.semaphore,
                         .value = completion_.value - frames_.size() + 1});
@@ -643,12 +805,27 @@ FrameStatus TriangleRenderer::draw_frame(float offset_uv,
   const auto frame = gpu::acquire(commands);
   if (!frame.render_view) {
     gpu::end_commands(commands);
+    if (frame.error != gpu::Error::none) {
+      SDL_LogError(SDL_LOG_CATEGORY_RENDER,
+                   "Could not acquire output (error %d)",
+                   static_cast<int>(frame.error));
+      return FrameStatus::error;
+    }
     return FrameStatus::unavailable;
   }
 
-  const bool off = antialiasing_ == Antialiasing::off;
-  if ((!off || model_index_count_ != 0) &&
-      !resize_targets(commands, frame.extent)) {
+  if (frame.format != surface_format_ || frame.color_space != surface_space_) {
+    surface_format_ = frame.format;
+    surface_space_ = frame.color_space;
+    SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "Surface changed; now presenting %s",
+                output_name(output_encoding()));
+  }
+  const auto encoding = output_encoding();
+  if (fixture_ == Fixture::sdr_patches ||
+      (fixture_ == Fixture::hdr_patches && encoding == OutputEncoding::sdr))
+    patch = {.pattern = PatchPattern::sdr_codes};
+
+  if (!resize_targets(commands, frame.extent)) {
     // NoGraphicsAPI requires every acquired image to be presented, even
     // if we cannot allocate the size-dependent offscreen textures.
     gpu::begin_render_pass(commands,
@@ -660,13 +837,34 @@ FrameStatus TriangleRenderer::draw_frame(float offset_uv,
     return FrameStatus::error;
   }
 
-  const float width = static_cast<float>(frame.extent.x);
-  const float height = static_cast<float>(frame.extent.y);
+  record_frame(
+      commands, slot,
+      {.offset_uv = offset_uv, .interval = frame_interval, .patch = patch},
+      {frame.render_view, frame.format, encoding});
+  present(commands);
+  advance_history(offset_uv);
+  return FrameStatus::submitted;
+}
+
+void TriangleRenderer::record_frame(gpu::CommandBuffer *commands,
+                                    const FrameSlot &slot,
+                                    const FrameSample &sample,
+                                    OutputTarget output,
+                                    gpu::RenderView *display_linear) {
+  const float width = static_cast<float>(extent_.x);
+  const float height = static_cast<float>(extent_.y);
+  const bool off = antialiasing_ == Antialiasing::off;
   TriangleFrame root{};
-  root.transform.x = 2.0F * offset_uv;
+  root.transform.x = 2.0F * sample.offset_uv;
   root.metrics = {1.0F / width, 1.0F / height, width, height};
+  root.output_slot = static_cast<uint32>(off ? SmaaTexture::color_linear
+                                             : SmaaTexture::resolved);
+  root.exposure_gain = exposure_gain_;
+  root.output_encoding = output.encoding;
+  root.display_patch = sample.patch;
+  root.gt7 = output.encoding == OutputEncoding::sdr ? gt7_sdr_ : gt7_hdr_;
   if (model_index_count_ != 0) {
-    update_camera(elapsed_seconds);
+    update_camera(sample.interval.count());
     root.skybox_slot = static_cast<uint32>(base_colors_.size());
     root.model_vertices =
         reinterpret_cast<ModelVertex *>(model_vertices_.range.gpu);
@@ -692,30 +890,47 @@ FrameStatus TriangleRenderer::draw_frame(float offset_uv,
   const bool temporal = antialiasing_ == Antialiasing::smaa_t2x;
   if (temporal) {
     // Clip displacement is opposite the raster sample position.
-    const float jitter = phase_ == 0 ? -0.5F : 0.5F;
-    root.clip_jitter = {jitter * root.metrics.x, jitter * root.metrics.y};
-    root.transform.x += root.clip_jitter.x;
-    root.transform.y = root.clip_jitter.y;
-    root.transform.z = history_valid_ ? offset_uv - previous_offset_uv_ : 0.0F;
-    const float index = static_cast<float>(phase_ + 1);
-    root.subsample_indices = {index, index, index, 0.0F};
+    if (sample.jitter) {
+      const float jitter = phase_ == 0 ? -0.5F : 0.5F;
+      root.clip_jitter = {jitter * root.metrics.x, jitter * root.metrics.y};
+      root.transform.x += root.clip_jitter.x;
+      root.transform.y = root.clip_jitter.y;
+      const float index = static_cast<float>(phase_ + 1);
+      root.subsample_indices = {index, index, index, 0.0F};
+    }
+    root.transform.z =
+        history_valid_ ? sample.offset_uv - previous_offset_uv_ : 0.0F;
     root.current_history = static_cast<uint32>(history_slots[phase_]);
     root.previous_history = static_cast<uint32>(history_slots[phase_ ^ 1U]);
     root.history_valid = history_valid_ ? 1U : 0U;
   }
   std::memcpy(slot.root.range.cpu, &root, sizeof(root));
-  if (off)
-    draw_scene(commands, slot.root.range.gpu, frame.render_view);
-  else
-    draw_smaa(commands, slot.root.range.gpu, frame.render_view);
 
-  present(commands);
-  if (temporal) {
+  // All frames reuse these targets on queue zero, including AA-off frames.
+  gpu::barrier(commands, gpu::Stage::fragment, gpu::Access::shader_read,
+               gpu::Stage::color_output, gpu::Access::color_write);
+  gpu::barrier(commands, gpu::Stage::color_output, gpu::Access::color_write,
+               gpu::Stage::color_output, gpu::Access::color_write);
+  draw_scene(commands, slot.root.range.gpu);
+  gpu::set_texture_descriptor_heap(commands, textures_);
+  if (!off) {
+    gpu::set_sampler_descriptor_heap(commands, samplers_);
+    draw_smaa(commands, slot.root.range.gpu);
+  }
+  make_color_visible(commands);
+  fullscreen_pass(commands, slot.root.range.gpu, output.view,
+                  output_pipelines_[static_cast<size_t>(output.format)]);
+  if (display_linear)
+    fullscreen_pass(commands, slot.root.range.gpu, display_linear,
+                    output_pipelines_[static_cast<size_t>(scene_format)]);
+}
+
+void TriangleRenderer::advance_history(float offset_uv) {
+  if (antialiasing_ == Antialiasing::smaa_t2x) {
     phase_ ^= 1U;
     previous_offset_uv_ = offset_uv;
     history_valid_ = true;
   }
-  return FrameStatus::submitted;
 }
 
 void TriangleRenderer::present(gpu::CommandBuffer *commands) {
@@ -725,11 +940,12 @@ void TriangleRenderer::present(gpu::CommandBuffer *commands) {
                           {.commands = {commands}, .completion = completion_});
 }
 
-void TriangleRenderer::orbit_camera(float yaw_delta, float pitch_delta) {
+void TriangleRenderer::orbit_camera(OrbitDelta delta) {
   if (model_index_count_ == 0)
     return;
-  target_yaw_ = std::remainder(target_yaw_ + yaw_delta, full_turn);
-  target_pitch_ = std::clamp(target_pitch_ + pitch_delta, -pitch_limit, pitch_limit);
+  target_yaw_ = std::remainder(target_yaw_ + delta.yaw, full_turn);
+  target_pitch_ =
+      std::clamp(target_pitch_ + delta.pitch, -pitch_limit, pitch_limit);
 }
 
 void TriangleRenderer::update_camera(float elapsed_seconds) {
@@ -742,9 +958,10 @@ void TriangleRenderer::update_camera(float elapsed_seconds) {
   constexpr float snap_angle = 0.0001F;
   const float blend = -std::expm1(-elapsed_seconds / response_seconds);
   const float yaw_delta = std::remainder(target_yaw_ - camera_yaw_, full_turn);
-  const float yaw = std::abs(yaw_delta) < snap_angle
-                        ? target_yaw_
-                        : std::remainder(camera_yaw_ + yaw_delta * blend, full_turn);
+  const float yaw =
+      std::abs(yaw_delta) < snap_angle
+          ? target_yaw_
+          : std::remainder(camera_yaw_ + yaw_delta * blend, full_turn);
   const float pitch = std::abs(target_pitch_ - camera_pitch_) < snap_angle
                           ? target_pitch_
                           : std::lerp(camera_pitch_, target_pitch_, blend);

@@ -1,5 +1,6 @@
 #include <NoGraphicsAPI/shader.slang>
 #include "triangle_shared.h"
+#include "scene_color.slang"
 
 GPU_ROOT(TriangleFrame, root);
 
@@ -34,7 +35,7 @@ float4 modelFragment(VertexOutput input) : SV_Target0
     uint slot = gpu_nonuniform_index(input.texture_index);
     Texture2D<float4> texture = gpu_texture<Texture2D<float4>>(slot);
     SamplerState sampler = gpu_sampler(slot);
-    return float4(texture.Sample(sampler, input.uv).rgb * input.base_color.rgb, 1.0);
+    return storeSceneColor(texture.Sample(sampler, input.uv).rgb * input.base_color.rgb);
 }
 
 struct TemporalOutput

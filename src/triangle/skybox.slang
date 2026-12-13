@@ -1,5 +1,6 @@
 #include <NoGraphicsAPI/shader.slang>
 #include "triangle_shared.h"
+#include "scene_color.slang"
 
 GPU_ROOT(TriangleFrame, root);
 
@@ -26,9 +27,7 @@ SkyVertex skyVertex(uint vertex_id : SV_VertexID)
 float4 skyColor(float3 direction)
 {
     TextureCube<float4> sky = gpu_texture<TextureCube<float4>>(root.skybox_slot);
-    float3 radiance = sky.Sample(gpu_sampler(root.skybox_slot), direction).rgb;
-    // Compress HDR highlights for the demo's SDR sRGB scene target.
-    return float4(radiance / (1.0 + max(radiance.r, max(radiance.g, radiance.b))), 1.0);
+    return storeSceneColor(sky.Sample(gpu_sampler(root.skybox_slot), direction).rgb);
 }
 
 [shader("fragment")]

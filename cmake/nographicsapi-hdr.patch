@@ -1,0 +1,369 @@
+--- a/src/NoGraphicsAPI.cpp
++++ b/src/NoGraphicsAPI.cpp
+@@ -108,6 +108,7 @@
+     switch (result)
+     {
+     case VK_SUCCESS: return Error::none;
++    case VK_ERROR_OUT_OF_DATE_KHR: return Error::out_of_date;
+     case VK_ERROR_OUT_OF_HOST_MEMORY:
+     case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+     case VK_ERROR_TOO_MANY_OBJECTS: return Error::out_of_memory;
+@@ -247,6 +248,7 @@
+     case Format::rg32_float: return VK_FORMAT_R32G32_SFLOAT;
+     case Format::rgba32_float: return VK_FORMAT_R32G32B32A32_SFLOAT;
+     case Format::rgb10a2_unorm: return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
++    case Format::bgr10a2_unorm: return VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+     case Format::rg11b10_float: return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+     case Format::d16_unorm: return VK_FORMAT_D16_UNORM;
+     case Format::d24_unorm_s8_uint: return VK_FORMAT_D24_UNORM_S8_UINT;
+@@ -268,6 +270,27 @@
+     return {};
+ }
+ 
++VkColorSpaceKHR to_vk(ColorSpace color_space) noexcept
++{
++    switch (color_space)
++    {
++    case ColorSpace::extended_srgb_linear: return VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
++    case ColorSpace::hdr10_st2084: return VK_COLOR_SPACE_HDR10_ST2084_EXT;
++    case ColorSpace::srgb: return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    }
++    return VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++}
++
++ColorSpace from_vk(VkColorSpaceKHR color_space) noexcept
++{
++    switch (color_space)
++    {
++    case VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT: return ColorSpace::extended_srgb_linear;
++    case VK_COLOR_SPACE_HDR10_ST2084_EXT: return ColorSpace::hdr10_st2084;
++    default: return ColorSpace::srgb;
++    }
++}
++
+ uint64 divide_up(uint64 value, uint64 divisor) noexcept
+ {
+     assert(divisor != 0);
+@@ -753,6 +776,7 @@
+     VkFormatFeatureFlags2 format_features[format_count]{};
+     bool texture_compression_etc2 = false;
+     bool swapchain_color_space_enabled = false;
++    PFN_vkSetHdrMetadataEXT set_hdr_metadata = nullptr;
+     VkSemaphore presentation_retirement = VK_NULL_HANDLE;
+     uint64 presentation_retirement_value = 0;
+     uint64 completed_presentation_retirement = 0;
+@@ -1439,7 +1463,9 @@
+     uint32 width = 0;
+     uint32 height = 0;
+     Format format = Format::bgra8_srgb;
++    Format sdr_fallback = Format::undefined;
+     VkColorSpaceKHR color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    VkHdrMetadataEXT hdr_metadata{};
+     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+     bool relative_present = false;
+     uint64_t time_domain_id = 0;
+@@ -1602,6 +1628,7 @@
+     VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT};
+     VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT};
+     VkPhysicalDeviceVulkan12Properties vulkan12_properties{ .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
++    bool hdr_metadata = false;
+     const char* missing_extensions[5]{};
+     uint32 missing_extension_count = 0;
+     char rejection_reason[1536]{};
+@@ -1757,6 +1784,7 @@
+     result.uniform_buffer16 = native_heap && features.vulkan11.uniformAndStorageBuffer16BitAccess == VK_TRUE;
+     result.khr_swapchain_maintenance1 = khr_swapchain_maintenance1;
+     result.relative_present = features.present_timing.presentAtRelativeTime == VK_TRUE;
++    result.hdr_metadata = surface && has_name({extensions, extension_count}, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+     result.swapchain_maintenance = surface && features.swapchain_maintenance1.swapchainMaintenance1 == VK_TRUE;
+ #if defined(NOGRAPHICSAPI_TEST_LEGACY_PRESENTATION)
+     result.swapchain_maintenance = false;
+@@ -2247,7 +2275,7 @@
+         };
+         first_queue += queue_counts[type];
+     }
+-    const char* enabled_device_extensions[10]{};
++    const char* enabled_device_extensions[11]{};
+     uint32 enabled_device_extension_count = 0;
+     enabled_device_extensions[enabled_device_extension_count++] = state->descriptor_heap
+         ? VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME : VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME;
+@@ -2261,6 +2289,8 @@
+     if (presentation)
+     {
+         enabled_device_extensions[enabled_device_extension_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
++        if (selected.hdr_metadata)
++            enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+         if (selected.relative_present)
+         {
+             enabled_device_extensions[enabled_device_extension_count++] = VK_EXT_PRESENT_TIMING_EXTENSION_NAME;
+@@ -2284,6 +2314,8 @@
+     if (error != Error::none)
+         return fail_device_creation(state, error);
+     first_queue = 0;
++    if (selected.hdr_metadata)
++        state->set_hdr_metadata = load_device_proc<PFN_vkSetHdrMetadataEXT>(state->device, "vkSetHdrMetadataEXT");
+     if (selected.relative_present)
+         state->get_time_domains = load_device_proc<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(state->device, "vkGetSwapchainTimeDomainPropertiesEXT");
+     for (uint32 type = 0; type < queue_type_count; ++type)
+@@ -2400,8 +2432,9 @@
+         state->swapchain->state = state;
+         state->swapchain->format = desc.swapchain_format;
+         state->swapchain->present_mode = present_mode(*state, desc.vsync);
+-        state->swapchain->color_space = desc.swapchain_color_space == ColorSpace::extended_srgb_linear
+-            ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++        state->swapchain->color_space = to_vk(desc.swapchain_color_space);
++        if (desc.swapchain_color_space == ColorSpace::srgb)
++            state->swapchain->sdr_fallback = desc.swapchain_format;
+         error = recreate_swapchain(*state->swapchain);
+         if (error != Error::none)
+             return fail_device_creation(state, error);
+@@ -2637,12 +2670,29 @@
+     return caps.currentExtent;
+ }
+ 
++Error surface_format_status(const Device& device, Format format, VkColorSpaceKHR color_space) noexcept
++{
++    if (!device.surface || format == Format::undefined ||
++        (color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR && !device.swapchain_color_space_enabled))
++        return Error::unsupported;
++    VkSurfaceFormatKHR formats[max_surface_formats]{};
++    uint32 count = max_surface_formats;
++    const VkResult result = vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, device.surface, &count, formats);
++    if (result != VK_SUCCESS && result != VK_INCOMPLETE)
++        return error_from_vk(result, "vkGetPhysicalDeviceSurfaceFormatsKHR");
++    for (uint32 index = 0; index < count; ++index)
++        if ((formats[index].format == to_vk(format) || formats[index].format == VK_FORMAT_UNDEFINED) &&
++            formats[index].colorSpace == color_space)
++            return Error::none;
++    return Error::unsupported;
++}
++
+ [[nodiscard]] bool swapchain_surface_configuration_changed(const Swapchain& swapchain) noexcept
+ {
+     VkSurfaceCapabilitiesKHR capabilities{};
+     const Error error = error_from_vk(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(swapchain.state->physical_device, swapchain.state->surface, &capabilities),
+         "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+-    require_error(error, "Display surface query");
++    if (error != Error::none) return true;
+ 
+     const VkExtent2D extent = drawable_extent(*swapchain.state, capabilities);
+     const uint32 variable_extent = UINT_MAX;
+@@ -2651,7 +2701,9 @@
+            extent.width != swapchain.width ||
+            extent.height != swapchain.height ||
+            capabilities.currentTransform != swapchain.transform ||
+-           choose_composite_alpha(capabilities.supportedCompositeAlpha) != swapchain.composite_alpha;
++           choose_composite_alpha(capabilities.supportedCompositeAlpha) != swapchain.composite_alpha ||
++           (swapchain.color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
++            surface_format_status(*swapchain.state, swapchain.format, swapchain.color_space) != Error::none);
+ }
+ 
+ Error recreate_swapchain(Swapchain& swapchain) noexcept
+@@ -2697,33 +2749,9 @@
+         return Error::unsupported;
+     }
+ 
+-    VkSurfaceFormatKHR formats[max_surface_formats]{};
+-    uint32 surface_format_count = 0;
+-    error = error_from_vk(vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, device.surface, &surface_format_count, nullptr),
+-        "vkGetPhysicalDeviceSurfaceFormatsKHR");
+-    if (error != Error::none)
+-        return error;
+-    if (surface_format_count == 0 || surface_format_count > max_surface_formats)
+-        return Error::unsupported;
+-    error = error_from_vk(vkGetPhysicalDeviceSurfaceFormatsKHR(device.physical_device, device.surface, &surface_format_count, formats),
+-        "vkGetPhysicalDeviceSurfaceFormatsKHR");
+-    if (error != Error::none)
+-        return error;
+-
+     const VkFormat requested_format = to_vk(swapchain.format);
+-    bool format_supported = false;
+-    for (uint32 index = 0; index < surface_format_count; ++index)
+-    {
+-        if ((formats[index].format == requested_format ||
+-             formats[index].format == VK_FORMAT_UNDEFINED) &&
+-            formats[index].colorSpace == swapchain.color_space)
+-        {
+-            format_supported = true;
+-            break;
+-        }
+-    }
+-    if (!format_supported)
+-        return Error::unsupported;
++    error = surface_format_status(device, swapchain.format, swapchain.color_space);
++    if (error != Error::none) return error;
+ 
+     if (extent.width == 0 || extent.height == 0)
+     {
+@@ -2841,6 +2869,8 @@
+     }
+     retire_swapchain_handle(swapchain);
+     swapchain.handle = new_handle;
++    if (device.set_hdr_metadata && swapchain.color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT && swapchain.hdr_metadata.sType)
++        device.set_hdr_metadata(device.device, 1, &swapchain.handle, &swapchain.hdr_metadata);
+     swapchain.relative_present = false;
+     if (timing_caps.presentAtRelativeTimeSupported)
+     {
+@@ -2877,6 +2907,34 @@
+ 
+ } // namespace
+ 
++bool supports_swapchain_format(const Device* device, Format format, ColorSpace color_space) noexcept
++{
++    return device && surface_format_status(*device, format, to_vk(color_space)) == Error::none;
++}
++
++bool set_hdr_metadata(Device* device, const HdrMetadata& metadata) noexcept
++{
++    assert(device && !device->acquired_swapchain);
++    if (!device->set_hdr_metadata || !device->swapchain ||
++        device->swapchain->color_space != VK_COLOR_SPACE_HDR10_ST2084_EXT)
++        return false;
++    Swapchain& swapchain = *device->swapchain;
++    swapchain.hdr_metadata = {
++        .sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT,
++        .displayPrimaryRed = {metadata.red_x, metadata.red_y},
++        .displayPrimaryGreen = {metadata.green_x, metadata.green_y},
++        .displayPrimaryBlue = {metadata.blue_x, metadata.blue_y},
++        .whitePoint = {metadata.white_x, metadata.white_y},
++        .maxLuminance = metadata.max_luminance,
++        .minLuminance = metadata.min_luminance,
++        .maxContentLightLevel = metadata.max_content_light,
++        .maxFrameAverageLightLevel = metadata.max_frame_average_light,
++    };
++    if (swapchain.handle && !swapchain.recreate_required)
++        device->set_hdr_metadata(device->device, 1, &swapchain.handle, &swapchain.hdr_metadata);
++    return true;
++}
++
+ Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept
+ {
+     assert(device && !device->acquired_swapchain);
+@@ -2884,8 +2942,7 @@
+         return Error::unsupported;
+ 
+     Swapchain& swapchain = *device->swapchain;
+-    const VkColorSpaceKHR requested_color_space = color_space == ColorSpace::extended_srgb_linear
+-        ? VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    const VkColorSpaceKHR requested_color_space = to_vk(color_space);
+     if (swapchain.format == format && swapchain.color_space == requested_color_space)
+         return Error::none;
+ 
+@@ -2898,9 +2955,9 @@
+     {
+         swapchain.format = old_format;
+         swapchain.color_space = old_color_space;
+-        // vkCreateSwapchainKHR retires oldSwapchain even when creation fails.
+-        if (!swapchain.handle)
+-            require_error(recreate_swapchain(swapchain), "Swapchain recreation");
++        // The next acquire recreates the restored format if the old handle retired.
++        if (!swapchain.handle || error == Error::out_of_date)
++            swapchain.recreate_required = true;
+     }
+     return error;
+ }
+@@ -2977,8 +3034,19 @@
+     {
+         if (!swapchain->handle || swapchain->recreate_required)
+         {
+-            const Error error = recreate_swapchain(*swapchain);
+-            require_error(error, "Swapchain recreation");
++            Error error = recreate_swapchain(*swapchain);
++            if (error == Error::unsupported && swapchain->sdr_fallback != Format::undefined &&
++                swapchain->color_space != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++            {
++                swapchain->format = swapchain->sdr_fallback;
++                swapchain->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++                swapchain->recreate_required = true;
++                error = recreate_swapchain(*swapchain);
++            }
++            if (error == Error::out_of_date)
++                return {};
++            if (error != Error::none)
++                return {.error = error};
+             const bool drawable = swapchain->handle && swapchain->width != 0 && swapchain->height != 0;
+             if (!drawable)
+                 return {};
+@@ -3002,10 +3070,10 @@
+         if (result == VK_ERROR_OUT_OF_DATE_KHR)
+         {
+             swapchain->recreate_required = true;
+-            continue;
++            return {};
+         }
+         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+-            abort_vk_failure(result, "vkAcquireNextImageKHR");
++            return {.error = error_from_vk(result, "vkAcquireNextImageKHR")};
+         assert((image_index < swapchain->image_count) && "swapchain returned an invalid image index");
+ 
+         swapchain->image_index = image_index;
+@@ -3036,6 +3104,8 @@
+         return {
+             .render_view = &swapchain->render_views[image_index],
+             .extent = {.x = swapchain->width, .y = swapchain->height},
++            .format = swapchain->format,
++            .color_space = from_vk(swapchain->color_space),
+         };
+     }
+ }
+--- a/include/NoGraphicsAPI/NoGraphicsAPI.hpp
++++ b/include/NoGraphicsAPI/NoGraphicsAPI.hpp
+@@ -37,6 +37,7 @@
+     device_lost,
+     driver_error,
+     out_of_memory,
++    out_of_date, // Transient WSI change.
+ };
+ 
+ using ErrorCallback = void (*)(const char* message, bool fatal) noexcept;
+@@ -155,6 +156,7 @@
+     bc6h_sfloat,
+     bc7_srgb,
+     bc7_unorm,
++    bgr10a2_unorm,
+ 
+     undefined, // Must remain last; preceding values are concrete texture formats.
+ };
+@@ -231,6 +233,7 @@
+     case Format::rg16_float:
+     case Format::r32_float:
+     case Format::rgb10a2_unorm:
++    case Format::bgr10a2_unorm:
+     case Format::rg11b10_float:
+     case Format::d24_unorm_s8_uint:
+     case Format::d32_float:
+@@ -481,7 +484,7 @@
+     bool storage_root16 = false; // GPU roots can contain 16-bit floating-point and integer members.
+ };
+ 
+-enum class ColorSpace : uint32 { srgb, extended_srgb_linear };
++enum class ColorSpace : uint32 { srgb, extended_srgb_linear, hdr10_st2084 };
+ 
+ #if defined(__linux__)
+ // Supply a display and exactly one native window handle. Keep extent current in drawable pixels on Wayland.
+@@ -522,6 +525,15 @@
+ {
+     RenderView* render_view = nullptr;
+     uint32x2 extent = {};
++    Format format = Format::undefined;
++    ColorSpace color_space = ColorSpace::srgb;
++    Error error = Error::none;
++};
++
++struct HdrMetadata
++{
++    float red_x, red_y, green_x, green_y, blue_x, blue_y, white_x, white_y;
++    float max_luminance, min_luminance, max_content_light, max_frame_average_light;
+ };
+ 
+ struct TextureDesc
+@@ -742,6 +754,9 @@
+ [[nodiscard]] const DeviceCaps& get_device_caps(const Device* device) noexcept;
+ [[nodiscard]] bool supports_texture_format(const Device* device, Format format, TextureUsage usage) noexcept;
+ [[nodiscard]] uint32x2 get_drawable_extent(Device* device) noexcept;
++[[nodiscard]] bool supports_swapchain_format(const Device* device, Format format, ColorSpace color_space) noexcept;
++// Applies to the active HDR10 swapchain and reapplies on its recreation.
++[[nodiscard]] bool set_hdr_metadata(Device* device, const HdrMetadata& metadata) noexcept;
+ // Call after wait_idle, outside an acquired frame. Unsupported pairs leave the current mode unchanged.
+ // A zero-size drawable defers swapchain recreation until acquire sees a nonzero extent.
+ [[nodiscard]] Error set_swapchain_format(Device* device, Format format, ColorSpace color_space) noexcept;

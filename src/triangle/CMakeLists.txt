@@ -4,6 +4,7 @@ endif()
 
 find_package(SDL3 3.2 CONFIG REQUIRED)
 find_package(Vulkan 1.4.357 REQUIRED)
+find_package(Git REQUIRED)
 enable_language(C)
 include(FetchContent)
 
@@ -11,6 +12,12 @@ include(FetchContent)
 FetchContent_Declare(NoGraphicsAPI
   URL https://codeload.github.com/sebbbi/NoGraphicsAPI/tar.gz/ee7545df613e9337c67088e2d2c7f3dd6c4f198e
   URL_HASH SHA256=4960c95dc9533b5aa6bca6d470d6b69f5490c647643ac40b31555d03d26e1722
+  PATCH_COMMAND
+    "${CMAKE_COMMAND}"
+      "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+      "-DSOURCE_DIR=<SOURCE_DIR>"
+      "-DPATCH_FILE=${PROJECT_SOURCE_DIR}/cmake/nographicsapi-hdr.patch"
+      -P "${PROJECT_SOURCE_DIR}/cmake/ApplyPinnedPatch.cmake"
   EXCLUDE_FROM_ALL
   SYSTEM
 )
@@ -44,7 +51,7 @@ FetchContent_GetProperties(cgltf)
 set(triangle_runtime_dir "${CMAKE_BINARY_DIR}/$<CONFIG>")
 set(triangle_shader_dir "${triangle_runtime_dir}/shaders")
 
-add_executable(protoengine_triangle main.cpp model_asset.cpp triangle_renderer.cpp)
+add_executable(protoengine_triangle main.cpp gt7.cpp gt7_probe.cpp hdr_probe.cpp model_asset.cpp triangle_renderer.cpp)
 set_target_properties(protoengine_triangle PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${triangle_runtime_dir}")
 target_compile_features(protoengine_triangle PRIVATE cxx_std_23)
 target_include_directories(protoengine_triangle SYSTEM PRIVATE "${cgltf_SOURCE_DIR}")
@@ -66,8 +73,12 @@ triangle_shader(model_temporal.frag model.slang modelTemporal fragment)
 triangle_shader(skybox.vert skybox.slang skyVertex vertex)
 triangle_shader(skybox.frag skybox.slang skyFragment fragment)
 triangle_shader(skybox_temporal.frag skybox.slang skyTemporal fragment)
-triangle_shader(smaa.vert smaa.slang fullscreenMain vertex)
-triangle_shader(smaa_edges.frag smaa.slang edgesMain fragment)
+triangle_shader(fullscreen.vert output.slang fullscreenMain vertex)
+triangle_shader(output.frag output.slang outputMain fragment)
+triangle_shader(gt7_probe.comp gt7_probe.slang gt7Probe compute)
+triangle_shader(hdr_fixture.frag hdr_fixture.slang fixtureMain fragment)
+triangle_shader(hdr_fixture_temporal.frag hdr_fixture.slang fixtureTemporal fragment)
+triangle_shader(smaa_edges.frag smaa.slang edgesMain fragment DEFINES SMAA_HDR_EDGES=1)
 triangle_shader(smaa_weights.frag smaa.slang weightsMain fragment)
 triangle_shader(smaa_neighborhood.frag smaa.slang neighborhoodMain fragment)
 triangle_shader(smaa_neighborhood_temporal.frag smaa.slang neighborhoodMain fragment DEFINES SMAA_REPROJECTION=1)
@@ -91,5 +102,6 @@ endfunction()
 # Tightly packed array bytes from iryoku/smaa@71c806a838bdd7d517df19192a20f0c61b3ca29d,
 # the same revision as SMAA.hlsl. See docs/wayfinding/smaa-t2x.md for the layout.
 triangle_copy_assets(smaa_reference shaders AreaTex.rg8 SearchTex.r8)
+triangle_copy_assets(. shaders gt7-LICENSE.txt)
 triangle_copy_assets(models models cube.gltf checker.ktx2)
 triangle_copy_assets(skyboxes skyboxes qwantani_moon_noon.ktx2)

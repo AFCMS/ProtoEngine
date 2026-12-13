@@ -1,5 +1,6 @@
 #include <NoGraphicsAPI/shader.slang>
 #include "triangle_shared.h"
+#include "scene_color.slang"
 
 GPU_ROOT(TriangleFrame, root);
 
@@ -33,7 +34,7 @@ VertexOutput vertexMain(uint vertexIndex : SV_VertexID)
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target0
 {
-    return float4(input.color, 1.0);
+    return storeSceneColor(input.color);
 }
 
 struct TemporalOutput
@@ -46,7 +47,7 @@ struct TemporalOutput
 TemporalOutput sceneTemporal(VertexOutput input)
 {
     TemporalOutput output;
-    output.color = float4(input.color, 1.0);
+    output.color = fragmentMain(input);
     output.velocity = root.transform.zw;
     return output;
 }

@@ -8,8 +8,23 @@ GPU_ROOT(TriangleFrame, root);
 #define SMAA_RT_METRICS root.metrics
 #define SMAATexture2D(tex) Texture2D<float4> tex
 #define SMAATexturePass2D(tex) tex
+
+float4 sampleSmaaPoint(Texture2D<float4> tex, float2 uv)
+{
+    float4 color = tex.SampleLevel(gpu_sampler(uint(SmaaSampler::point_clamp)), uv, 0);
+#if defined(SMAA_HDR_EDGES)
+    // Only the edge entry point sees this exposed, bounded luma proxy.
+    // An on-demand proxy avoids allocating another fullscreen attachment.
+    float y = dot(color.rgb, float3(0.2126, 0.7152, 0.0722)) * root.exposure_gain;
+    float proxy = sqrt(y / (1.0 + y));
+    return float4(proxy.xxx, 1.0);
+#else
+    return color;
+#endif
+}
+
 #define SMAASampleLevelZero(tex, uv) tex.SampleLevel(gpu_sampler(uint(SmaaSampler::linear_clamp)), (uv), 0)
-#define SMAASampleLevelZeroPoint(tex, uv) tex.SampleLevel(gpu_sampler(uint(SmaaSampler::point_clamp)), (uv), 0)
+#define SMAASampleLevelZeroPoint(tex, uv) sampleSmaaPoint(tex, uv)
 #define SMAASampleLevelZeroOffset(tex, uv, offset) tex.SampleLevel(gpu_sampler(uint(SmaaSampler::linear_clamp)), (uv), 0, (offset))
 #define SMAASample(tex, uv) SMAASampleLevelZero(tex, uv)
 #define SMAASamplePoint(tex, uv) SMAASampleLevelZeroPoint(tex, uv)
@@ -17,13 +32,6 @@ GPU_ROOT(TriangleFrame, root);
 #define SMAA_FLATTEN [flatten]
 #define SMAA_BRANCH [branch]
 #include "smaa_reference/SMAA.hlsl"
-
-[shader("vertex")]
-float4 fullscreenMain(uint vertexIndex : SV_VertexID) : SV_Position
-{
-    float2 corner = float2((vertexIndex << 1) & 2, vertexIndex & 2);
-    return float4(corner * 2.0 - 1.0, 0.0, 1.0);
-}
 
 [ForceInline]
 Texture2D<float4> sampledTexture(SmaaTexture slot)
@@ -37,7 +45,7 @@ float2 edgesMain(float4 position : SV_Position) : SV_Target0
     float2 uv = position.xy * root.metrics.xy;
     float4 offsets[3];
     SMAAEdgeDetectionVS(uv, offsets);
-    return SMAALumaEdgeDetectionPS(uv, offsets, sampledTexture(SmaaTexture::color_encoded));
+    return SMAALumaEdgeDetectionPS(uv, offsets, sampledTexture(SmaaTexture::color_linear));
 }
 
 [shader("fragment")]

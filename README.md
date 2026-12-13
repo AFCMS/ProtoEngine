@@ -60,7 +60,7 @@ The same app can preview a static glTF scene with a KTX2 base-color texture.
 The [SMAA shaders](src/triangle/smaa.slang) use NoGraphicsAPI's texture and sampler heaps;
 see the [implementation notes](docs/wayfinding/smaa-t2x.md) for the reference and conventions.
 
-Install the SDL3 development package, Vulkan 1.4.357+ headers and the Vulkan loader,
+Install Git, the SDL3 development package, Vulkan 1.4.357+ headers and the Vulkan loader,
 Python 3.9+, [Slang](https://github.com/shader-slang/slang/releases) 2026.14.1+,
 SPIRV-Tools 2026.3+ (`spirv-val`), and Bash (Git Bash on Windows) for libktx's
 build. The GPU and driver must support
@@ -83,6 +83,62 @@ Vsync is on by default. To disable FIFO pacing at launch, run:
 
 The default is `--aa=off`. Use `--aa=1x` for spatial SMAA or `--aa=t2x` for
 two-phase temporal SMAA. Add `--animate` in any mode to move the scene horizontally.
+
+All modes render into linear BT.709/D65 RGBA16F. After AA, the output pass
+applies exposure, maps through GT7 in linear BT.2020, fits the result to the SDR
+gamut, and writes linear values to the sRGB attachment. The default is fixed
+`0 EV`; use `--exposure=1` to double the scene input to GT7. SDR uses the
+250-nit reference curve to produce relative sRGB values. HDR output instead
+keeps absolute luminance until the final encoding.
+Use `--fixture=hdr --animate` to see the HDR steps, emissives, material spheres,
+and moving stripe. `--fixture=sdr-patches` bypasses the scene mapping and shows
+known display-linear SDR patches.
+
+Run the deterministic Vulkan probe without a window:
+
+```sh
+./build/linux-triangle/Debug/protoengine_triangle --aa=off --hdr-probe
+./build/linux-triangle/Debug/protoengine_triangle --aa=1x --hdr-probe
+./build/linux-triangle/Debug/protoengine_triangle --aa=t2x --hdr-probe
+```
+
+The probe checks scene and resolved HDR values, repeatability, motion and a
+history reset. It compares Slang against Polyphony's GT7 reference through a CPU
+oracle and checks every pixel of the fixture against the final SDR transform.
+Use `--hdr-probe=/existing/directory/name` to save raw scene, resolved,
+display-linear (RGBA16F), and encoded (RGBA8 sRGB) readings plus metadata.
+The metadata records the GPU and any explicit Vulkan ICD selection; the
+pinned backend does not expose a driver version.
+The motion probe also logs the sample left behind by the stripe: T2x can retain
+history where the stripe reveals the background; the explicit reset must clear it.
+
+#### HDR output and calibration
+
+SDR is the default. Use `--output=scrgb` for signed FP16 or `--output=hdr10`
+for 10-bit BT.2020/PQ. A request falls back to SDR if the surface does not offer
+its format and color space together. Check the log for the pair actually used;
+advertised HDR input support does not prove that the display is running in HDR.
+
+```sh
+./build/linux-triangle/Debug/protoengine_triangle --fixture=hdr-patches --output=hdr10
+./build/linux-triangle/Debug/protoengine_triangle --fixture=hdr --output=hdr10 --peak-nits=600
+```
+
+In the first command, **1–7** select black, 0.01, 80, 100, 203, 600, and
+1,000 nits, **8** selects the UI white reference, and **9** selects the known
+peak if available. **Space** switches between 10% and full-window coverage;
+**F** still toggles fullscreen. Use `--patch-nits=N` for an exact patch to
+measure. The window title shows the requested stimulus, or explicitly says
+SDR fallback; it does not report a measurement.
+
+In the second command, replace `600` with the measured small-window peak of the
+display you start on. Windows can also supply a peak through SDL when desktop
+HDR is enabled. A normal HDR scene needs a peak in GT7's 250–10,000 nit range;
+the patch fixture bypasses GT7 and can run without this value. Set scene white
+with `--exposure` separately. `--ui-white-nits` overrides the reference patch,
+and `--full-frame-nits` and `--black-nits` log separate measurements without
+changing the tone curve. The offscreen probe also checks the HDR encoders and,
+with a capture prefix, saves their absolute patch buffers.
 
 To display the bundled textured cube or preview another asset:
 
